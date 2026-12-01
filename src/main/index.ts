@@ -16,6 +16,7 @@ import { candidatesFor, homesOf, pickTarget, siblingsFor } from './servicelinks'
 import { acceptPopupRequest, createPopups, openTarget } from './popups'
 import { blockedLine, isGesture, isSignIn, loadBlocking, popupBlocked, saveBlocking, type BlockingSettings } from './blocking'
 import { createAdblock } from './adblock'
+import { createGoogleShare, loadGoogleShare, saveGoogleShare, type CookieStore } from './googleshare'
 import { buildInWorker, loadEngineBytes, PRELOAD_PATH } from './adengine'
 import { createBlockState, shieldMenuItems } from './blockstate'
 import { createDispatcher } from './webrequest'
@@ -215,6 +216,13 @@ const dispatcherFor = (ses: Electron.Session) => {
   return d
 }
 const blockSessions = new Set<Electron.Session>()
+// Shared Google sign-in (D47): one Google login for every account, kept in its own partition. Settings > General.
+let shareGoogle = loadGoogleShare(dir)
+let googleShare: ReturnType<typeof createGoogleShare> | undefined
+function shareGoogleLogin(ses: Electron.Session): void {
+  googleShare ??= createGoogleShare(session.fromPartition('persist:google-signin').cookies as unknown as CookieStore, () => shareGoogle, (l) => console.warn('[guisedesk] ' + l))
+  void googleShare.add(ses.cookies as unknown as CookieStore)
+}
 function hookBlocking(ses: Electron.Session): void {
   blockSessions.add(ses)
   void adblock.setSession(ses, dispatcherFor(ses), blocking.ads)
@@ -700,6 +708,7 @@ function viewFor(a: Account): WebContentsView {
     const ses = v.webContents.session
     hookDownloads(ses)
     hookBlocking(ses)
+    shareGoogleLogin(ses)
     ses.setPermissionRequestHandler((_wc, permission, cb) => cb(permissionAllowed(permission)))
     ses.setPermissionCheckHandler((_wc, permission) => permissionAllowed(permission))
     const preset = presetFor(a.serviceId)
@@ -1256,6 +1265,15 @@ function createWindow(): BrowserWindow {
       appendEvent(dir, `restore failed ${String((err as Error)?.message ?? err)}`)
       return { error: `Could not restore the backup: ${String((err as Error)?.message ?? err)}` }
     }
+  })
+  // Shared Google sign-in (D47): Settings > General. Turning it on shares the login with every open account now.
+  gipc.handle('google-share:get', (e: { sender: { id: number } }) => (fromApp(e) ? shareGoogle : undefined))
+  gipc.handle('google-share:set', (e: { sender: { id: number } }, on: unknown) => {
+    if (!fromApp(e) || typeof on !== 'boolean') return false
+    shareGoogle = on
+    saveGoogleShare(dir, on)
+    appendEvent(dir, `google sign-in sharing ${on ? 'on' : 'off'}`)
+    return true
   })
   // Ad and pop-up blocking (D45): Settings > General. Ads apply to every open session at once; pop-ups to the next window.open.
   gipc.handle('blocking:get', (e: { sender: { id: number } }) => (fromApp(e) ? blocking : undefined))

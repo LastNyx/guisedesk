@@ -194,6 +194,8 @@ if (service) {
   setDownloadsAsk: (ask: boolean) => ipcRenderer.invoke('downloads:set', { ask }),
   pickDownloadsDir: () => ipcRenderer.invoke('downloads:pick'),
   blocking: () => ipcRenderer.invoke('blocking:get'),
+  googleShare: () => ipcRenderer.invoke('google-share:get'),
+  setGoogleShare: (on: boolean) => ipcRenderer.invoke('google-share:set', on),
   setBlocking: (v: { ads?: boolean; popups?: boolean }) => ipcRenderer.invoke('blocking:set', v),
   blockState: () => ipcRenderer.invoke('block:state'),
   onBlock: (cb: (s: unknown) => void) => ipcRenderer.on('block:update', (_e, s) => cb(s)),

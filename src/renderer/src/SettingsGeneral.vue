@@ -37,6 +37,16 @@ onMounted(async () => {
   if (b) block.value = b
 })
 
+const gshare = ref(true)
+onMounted(async () => {
+  const g = await window.guisedesk.googleShare?.()
+  if (typeof g === 'boolean') gshare.value = g
+})
+async function toggleGoogle() {
+  const next = !gshare.value
+  if (await window.guisedesk.setGoogleShare(next)) gshare.value = next
+}
+
 async function toggleBlock(key: 'ads' | 'popups') {
   const next = !block.value[key]
   if (await window.guisedesk.setBlocking({ [key]: next })) block.value = { ...block.value, [key]: next }
@@ -89,6 +99,13 @@ const backupMode = ref<'export' | 'restore' | undefined>()
       <div class="sr">
         <span class="t"><b>Block pop-ups</b><span>Windows a page opens without a click, and ad pages, are dropped. Middle-click and sign-in windows still open.</span></span>
         <button class="tg" :class="{ on: block.popups }" role="switch" :aria-checked="block.popups" aria-label="Block pop-ups" @click="toggleBlock('popups')"></button>
+      </div>
+    </div>
+    <div class="card">
+      <h4>Sign-in</h4>
+      <div class="sr">
+        <span class="t"><b>Share Google sign-in</b><span>Sign in to Google once; "Continue with Google" in any account (new ones too) only asks which Google account. Each site's own login stays separate.</span></span>
+        <button class="tg gshare" :class="{ on: gshare }" role="switch" :aria-checked="gshare" aria-label="Share Google sign-in" @click="toggleGoogle"></button>
       </div>
     </div>
     <div class="card">
