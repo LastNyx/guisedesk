@@ -56,20 +56,22 @@ export interface HandOver {
 }
 
 /**
- * Removing a host that still has members: the first remaining member becomes the host of the kept partition and
- * takes its extensions (union, host's first), sign-in links and proxy. Null when nothing needs moving.
+ * Removing a partition's host (named or stand-in) while members remain: the first remaining member becomes the host
+ * and takes over its settings. Extensions are a union (host's first); sign-in links and proxy REPLACE the new host's
+ * own (absent = cleared), so leftovers from before it was a sharer never start to apply. Null when no member remains.
  */
 export function handOverHost(
   removedId: string,
   accounts: { id: string; shareWith?: string; extensions?: string[]; signIn?: Record<string, string | undefined>; proxy?: string }[]
 ): HandOver | null {
   const gone = accounts.find((x) => x.id === removedId)
-  if (!gone || gone.shareWith) return null
-  const next = accounts.find((x) => x.id !== removedId && x.shareWith === removedId)
+  if (!gone || !isPartitionHost(gone, accounts)) return null
+  const key = partitionKey(gone)
+  // Same rule as partitionHost's fallback once `gone` is out of the list: the first remaining member on the partition.
+  const next = accounts.find((x) => x.id !== removedId && partitionKey(x) === key)
   if (!next) return null
   const extensions = [...(gone.extensions ?? [])]
   for (const id of next.extensions ?? []) if (!extensions.includes(id)) extensions.push(id)
   const hasLink = !!gone.signIn && Object.keys(gone.signIn).length > 0
-  if (!gone.extensions?.length && !hasLink && !gone.proxy) return null
-  return { id: next.id, extensions, ...(hasLink ? { signIn: { ...next.signIn, ...gone.signIn } } : {}), ...(gone.proxy ? { proxy: gone.proxy } : {}) }
+  return { id: next.id, extensions, ...(hasLink ? { signIn: { ...gone.signIn } } : {}), ...(gone.proxy ? { proxy: gone.proxy } : {}) }
 }

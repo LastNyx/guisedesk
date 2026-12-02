@@ -70,10 +70,28 @@ describe('handOverHost', () => {
   it('moves extensions (union), signIn and proxy to the first remaining member', () => {
     expect(handOverHost('h', before)).toEqual({ id: 's1', extensions: [EXT, EXT2], signIn: { google: 'i1' }, proxy: 'http://p.local:8080' })
   })
-  it('nothing for a sharer, a lone host or an empty host', () => {
+  it('nothing for a sharer or a lone host', () => {
     expect(handOverHost('s1', before)).toBeNull()
     expect(handOverHost('h', [before[0]])).toBeNull()
-    expect(handOverHost('h', [{ id: 'h' }, { id: 's', shareWith: 'h' }])).toBeNull()
+  })
+  it('an empty host still hands over, clearing the new host\'s own leftovers', () => {
+    const accts = [{ id: 'h' }, { id: 's', shareWith: 'h', signIn: { google: 'old' }, proxy: 'http://old:1' }]
+    expect(handOverHost('h', accts)).toEqual({ id: 's', extensions: [] })
+    const dir = mkdtempSync(join(tmpdir(), 'gd-fix10-'))
+    setProxyAuthCodec(undefined)
+    saveAccounts(dir, accts as never)
+    saveProxyAuth(dir, 's', { username: 'old', password: 'x' })
+    applyHandOver(dir, handOverHost('h', accts)!, 'h')
+    const s = loadAccounts(dir).find((a) => a.id === 's')!
+    expect(s.signIn).toBeUndefined()
+    expect(s.proxy).toBeUndefined()
+    expect(loadProxyAuth(dir)).toEqual({})
+  })
+  it('removing the stand-in host hands over again (H, then S1): S2 keeps the settings', () => {
+    const afterH = before.slice(1).map((a) => (a.id === 's1' ? { ...a, ...handOverHost('h', before)! } : a))
+    expect(isPartitionHost(afterH[0], afterH)).toBe(true)
+    expect(handOverHost('s1', afterH)).toEqual({ id: 's2', extensions: [EXT, EXT2], signIn: { google: 'i1' }, proxy: 'http://p.local:8080' })
+    expect(handOverHost('s2', afterH)).toBeNull() // s2 is a sharer while s1 is host
   })
   it('applyHandOver writes the accounts and re-keys the proxy-auth entry', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gd-fix10-'))

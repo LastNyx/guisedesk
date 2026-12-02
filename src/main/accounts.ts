@@ -137,13 +137,19 @@ export function setExtensions(dir: string, id: string, extensions: string[]): Ac
 export function applyHandOver(dir: string, h: HandOver, removedId: string): Account[] {
   const accounts = loadAccounts(dir).map((a) => {
     if (a.id !== h.id) return a
-    return { ...a, extensions: h.extensions, ...(h.signIn ? { signIn: h.signIn as Account['signIn'] } : {}), ...(h.proxy ? { proxy: h.proxy } : {}) }
+    // The new host's own link and proxy are replaced, not merged (absent = cleared).
+    const { signIn: _s, proxy: _p, ...rest } = a
+    return { ...rest, extensions: h.extensions, ...(h.signIn ? { signIn: h.signIn as Account['signIn'] } : {}), ...(h.proxy ? { proxy: h.proxy } : {}) }
   })
   saveAccounts(dir, accounts)
   const { creds, kept } = readProxyAuth(dir)
-  if (removedId in creds || removedId in kept) {
+  const stale = !h.proxy && (h.id in creds || h.id in kept)
+  if (removedId in creds || removedId in kept || stale) {
+    // The new host's own sign-in is replaced by the removed host's (or dropped when it had none).
+    delete creds[h.id]
+    delete kept[h.id]
     if (removedId in creds) creds[h.id] = creds[removedId]
-    else kept[h.id] = kept[removedId]
+    else if (removedId in kept) kept[h.id] = kept[removedId]
     delete creds[removedId]
     delete kept[removedId]
     writeProxyAuth(dir, creds, kept)

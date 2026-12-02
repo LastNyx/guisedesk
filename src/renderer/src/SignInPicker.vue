@@ -13,7 +13,7 @@ onMounted(() => veil.value?.focus())
     <div class="glass picker" role="dialog" :aria-label="`${provider} sign-in`">
       <button class="ib x" title="Close (Esc)" aria-label="Close" @click="emit('choose', null)"><svg class="i" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" /></svg></button>
       <h3>Sign in with {{ provider }}</h3>
-      <p class="sub">Which {{ provider }} account should {{ account }} use? Accounts you pick the same one for share that login.</p>
+      <p class="sub">Which {{ provider }} account should {{ account }} use? Accounts that pick the same one share that login.</p>
       <div v-for="o in options" :key="o.id" class="row idn" @click="emit('choose', { kind: 'identity', id: o.id })">
         <div class="t">
           <div class="nm">{{ o.label }}</div>
