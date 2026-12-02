@@ -62,15 +62,28 @@ function startDrag(ev: PointerEvent) {
   if (props.collapsed) return
   const x0 = ev.clientX
   const w0 = sideWidth(false, props.width)
+  const grip = ev.currentTarget as HTMLElement | null
   const move = (e: PointerEvent) => (dragW.value = Math.min(SIDE_MAX, Math.max(SIDE_MIN, w0 + e.clientX - x0)))
-  const up = () => {
+  // Always ends here: up commits the width; cancel or a lost capture drops it. Listeners never outlive the drag.
+  const end = (commit: boolean) => {
     window.removeEventListener('pointermove', move)
     window.removeEventListener('pointerup', up)
-    if (dragW.value !== null) emit('resize', dragW.value)
+    window.removeEventListener('pointercancel', cancel)
+    grip?.removeEventListener('lostpointercapture', cancel)
+    if (commit && dragW.value !== null) emit('resize', dragW.value)
     dragW.value = null
+  }
+  const up = () => end(true)
+  const cancel = () => end(false)
+  try {
+    grip?.setPointerCapture?.(ev.pointerId)
+  } catch {
+    /* no capture: the window listeners still end the drag */
   }
   window.addEventListener('pointermove', move)
   window.addEventListener('pointerup', up)
+  window.addEventListener('pointercancel', cancel)
+  grip?.addEventListener('lostpointercapture', cancel)
 }
 const tip = (a: Acc) => (props.collapsed ? `${a.label} · ${serviceName(a)}` : undefined)
 

@@ -35,6 +35,7 @@ import { decideNotification, quietOutsideWorkHours } from './notify'
 import { permissionAllowed } from './permissions'
 import { createHibernator, launchAsleep, limitMinutes } from './hibernate'
 import { createLock, isLockShortcut } from './lock'
+import { createQuitFlush } from './quitflush'
 import { createGuardedIpc } from './guard'
 import { wireTriggers } from './triggers'
 import { resetData, RESET_WORD } from './reset'
@@ -2359,18 +2360,28 @@ async function checkLogins(): Promise<void> {
     appendEvent(dir, `login check failed ${String(err)}`)
   }
 }
-app.on('before-quit', () => {
+const quitFlush = createQuitFlush({
+  flushAll: () => {
+    const out: Promise<unknown>[] = []
+    for (const v of views.values()) {
+      if (v.webContents.isDestroyed()) continue
+      out.push(v.webContents.session.cookies.flushStore())
+      v.webContents.session.flushStorageData()
+    }
+    return out
+  },
+  exit: (code) => app.exit(code),
+  timeoutMs: 3000,
+  quit: () => app.quit()
+})
+app.on('before-quit', (e) => {
   quitting = true
   appendEvent(dir, 'quit')
-  // Write cookies and storage to disk before exit, so a quit or update right after a login keeps it.
-  for (const v of views.values()) {
-    if (v.webContents.isDestroyed()) continue
-    void v.webContents.session.cookies.flushStore().catch(() => {})
-    v.webContents.session.flushStorageData()
-  }
+  // Write cookies and storage to disk before exit (3 s cap), so a quit or update right after a login keeps it.
+  quitFlush.beforeQuit(e)
 })
 // Session end (logout/shutdown) and kill: same flush, then exit.
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) process.on(sig, () => {
   appendEvent(dir, `signal ${sig}`)
-  app.quit()
+  quitFlush.signal()
 })

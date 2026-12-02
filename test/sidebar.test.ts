@@ -237,3 +237,38 @@ describe('App sidebar state', () => {
     expect(a.find('.side').classes()).toContain('mini')
   })
 })
+
+describe('Sidebar resize drag (D52 fix)', () => {
+  const start = () => {
+    const c = mount(Sidebar, { props: { accounts }, attachTo: document.body })
+    const grip = c.find('.grip').element as HTMLElement
+    const capture = vi.fn()
+    ;(grip as unknown as { setPointerCapture: unknown }).setPointerCapture = capture
+    const fire = (t: EventTarget, type: string, x = 0) => t.dispatchEvent(new MouseEvent(type, { clientX: x, bubbles: true }))
+    return { c, grip, capture, fire }
+  }
+  it('captures the pointer on pointerdown and commits on pointerup', () => {
+    const { c, grip, capture, fire } = start()
+    fire(grip, 'pointerdown', 100)
+    expect(capture).toHaveBeenCalledTimes(1)
+    fire(window, 'pointermove', 140)
+    fire(window, 'pointerup', 140)
+    expect(c.emitted('resize')).toHaveLength(1)
+    c.unmount()
+  })
+  for (const type of ['pointercancel', 'lostpointercapture']) {
+    it(`ends on ${type} without committing, and stops listening`, () => {
+      const { c, grip, fire } = start()
+      const rm = vi.spyOn(window, 'removeEventListener')
+      fire(grip, 'pointerdown', 100)
+      fire(window, 'pointermove', 140)
+      fire(type === 'pointercancel' ? window : grip, type)
+      expect(rm.mock.calls.map((x) => x[0])).toEqual(expect.arrayContaining(['pointermove', 'pointerup', 'pointercancel']))
+      fire(window, 'pointermove', 200)
+      fire(window, 'pointerup', 200)
+      expect(c.emitted('resize')).toBeUndefined()
+      rm.mockRestore()
+      c.unmount()
+    })
+  }
+})
