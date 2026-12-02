@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
-import { actionClick, checkExtensionUpdates, compareVersions, createExtensionFetcher, enabledFor, listInstalled, loadUpdateTimes, parseExtensionId, parseUpdateVersion, readManifest, readyCopy, saveUpdateTimes, toggled, updateCheckUrl } from '../src/main/extensions'
+import { actionClick, checkExtensionUpdates, compareVersions, createExtensionFetcher, enabledFor, listInstalled, loadUpdateTimes, parseExtensionId, parseUpdateVersion, readManifest, findReadyCopy, cleanupLeftovers, safeExternalUrl, wantedForPartition, toggleHost, parseToggle, saveUpdateTimes, toggled, updateCheckUrl } from '../src/main/extensions'
 import { appendEvent, lostLogins } from '../src/main/events'
 import SettingsExtensions from '../src/renderer/src/SettingsExtensions.vue'
 
@@ -207,9 +207,11 @@ describe('extension download (D49)', () => {
     unpack(root, WAWP, '5.2.10_0', false)
     unpack(root, WAWP, '5.2.8_0')
     const best = unpack(root, WAWP, '5.2.9_0')
-    expect(readyCopy(root, WAWP)).toBe(best)
+    expect(findReadyCopy(root, WAWP)).toBe(best)
+    expect(readdirSync(join(root, WAWP)).length).toBe(4)
+    cleanupLeftovers(root, WAWP)
     expect(readdirSync(join(root, WAWP)).sort()).toEqual(['5.2.8_0', '5.2.9_0'])
-    expect(readyCopy(root, 'none')).toBeNull()
+    expect(findReadyCopy(root, 'none')).toBeNull()
     expect(compareVersions([5, 2, 10], [5, 2, 9])).toBeGreaterThan(0)
   })
   it('the ENOTEMPTY case: an empty version folder left by a failed rename is cleared, then downloaded once', async () => {
@@ -226,6 +228,110 @@ describe('extension download (D49)', () => {
     expect(a).toBe(b); expect(b).toBe(c)
     expect(await fetch(WAWP)).toBe(a)
     expect(download).toHaveBeenCalledOnce()
+  })
+})
+
+describe('extension fixes (04)', () => {
+  const unpack = (root: string, id: string, name: string, manifest = true) => {
+    const d = join(root, id, name)
+    mkdirSync(d, { recursive: true })
+    if (manifest) writeFileSync(join(d, 'manifest.json'), '{}')
+    return d
+  }
+  it('only http(s) urls from extensions go out', () => {
+    expect(safeExternalUrl('https://example.com/a')).toBe('https://example.com/a')
+    expect(safeExternalUrl('http://example.com')).toBe('http://example.com/')
+    for (const u of ['file:///etc/passwd', 'javascript:alert(1)', 'smb://x/y', 'chrome://settings', 'nope', '', undefined, 5]) expect(safeExternalUrl(u)).toBeNull()
+  })
+  it('listing during an in-flight install deletes nothing', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gd-ext-'))
+    let release!: () => void
+    const download = vi.fn(async (id: string, dir: string) => {
+      unpack(dir, id, 'tmp-uuid')
+      unpack(dir, id, '5.2.9_0', false)
+      await new Promise<void>((r) => (release = r))
+      return unpack(dir, id, '5.2.9_1', true)
+    })
+    const fetch = createExtensionFetcher(root, download)
+    const p = fetch(WAWP)
+    expect(listInstalled(root)).toEqual([])
+    expect(findReadyCopy(root, WAWP)).toBeNull()
+    expect(readdirSync(join(root, WAWP)).sort()).toEqual(['5.2.9_0', 'tmp-uuid'])
+    release()
+    await p
+  })
+  it('the fetcher removes leftovers right before downloading', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gd-ext-'))
+    unpack(root, WAWP, 'tmp-uuid')
+    const download = vi.fn(async (id: string, dir: string) => {
+      expect(existsSync(join(dir, id, 'tmp-uuid'))).toBe(false)
+      return unpack(dir, id, '1.0_0')
+    })
+    await createExtensionFetcher(root, download)(WAWP)
+    expect(download).toHaveBeenCalledOnce()
+  })
+  it('remove waits for an in-flight download to settle', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gd-ext-'))
+    let release!: () => void
+    const fetch = createExtensionFetcher(root, async (id, dir) => {
+      await new Promise<void>((r) => (release = r))
+      return unpack(dir, id, '1.0_0')
+    })
+    const p = fetch(WAWP)
+    const order: string[] = []
+    const idle = fetch.idle(WAWP).then(() => order.push('idle'))
+    await Promise.resolve()
+    expect(order).toEqual([])
+    release()
+    await p
+    await idle
+    expect(order).toEqual(['idle'])
+    await fetch.idle(WAWP)
+    const failing = createExtensionFetcher(root, async () => { throw new Error('x') })
+    const f = failing('b'.repeat(32)).catch(() => 'failed')
+    await failing.idle('b'.repeat(32))
+    expect(await f).toBe('failed')
+  })
+  it('wanted set per partition is the union over host and sharers', () => {
+    const A = WAWP, B = 'b'.repeat(32)
+    const accs = [
+      { id: 'ig', extensions: [A] },
+      { id: 'th', shareWith: 'ig', extensions: [B] },
+      { id: 'other', extensions: [B] }
+    ]
+    expect(wantedForPartition(accs[0], accs, [A, B]).sort()).toEqual([A, B].sort())
+    expect(wantedForPartition(accs[1], accs, [A, B]).sort()).toEqual([A, B].sort())
+    expect(wantedForPartition(accs[2], accs, [A, B])).toEqual([B])
+    expect(wantedForPartition(accs[0], accs, [A])).toEqual([A])
+  })
+  it('a sharer cannot toggle; the host can', () => {
+    const accs = [{ id: 'ig' }, { id: 'th', shareWith: 'ig' }]
+    expect(toggleHost(accs, 'th')).toBeNull()
+    expect(toggleHost(accs, 'ig')?.id).toBe('ig')
+    expect(toggleHost(accs, 'zz')).toBeNull()
+  })
+  it('accounts:extension validator rejects bad input and non-app senders', () => {
+    const ok = [true, 'ig', WAWP, true] as const
+    expect(parseToggle(...ok)).toEqual({ id: 'ig', extId: WAWP, on: true })
+    expect(parseToggle(false, 'ig', WAWP, true)).toBeNull()
+    expect(parseToggle(true, 5, WAWP, true)).toBeNull()
+    expect(parseToggle(true, 'ig', '../x', true)).toBeNull()
+    expect(parseToggle(true, 'ig', WAWP.toUpperCase(), true)).toBeNull()
+    expect(parseToggle(true, 'ig', WAWP, 'yes')).toBeNull()
+  })
+  it('Settings shows a sharer read-only with the host name', async () => {
+    const row = { id: WAWP, name: 'WA', version: '1' }
+    const ig = { id: 'ig', serviceId: 'instagram', label: 'Insta', colour: '#000', order: 0, extensions: [WAWP] }
+    const th = { id: 'th', serviceId: 'threads', label: 'Thr', colour: '#000', order: 1, shareWith: 'ig' }
+    const setExtension = vi.fn(async () => ({ accounts: [ig, th], disabledServices: [] }))
+    ;(window as unknown as { guisedesk: unknown }).guisedesk = { extensions: async () => [row], setExtension }
+    const w = mount(SettingsExtensions, { props: { accounts: [ig, th] } })
+    await flushPromises()
+    const rows = w.findAll('.sr')
+    const sharer = rows.find((r) => r.text().includes('Thr'))!
+    expect(sharer.text()).toContain('Set on Insta')
+    expect(sharer.find('.tg').exists()).toBe(false)
+    expect(sharer.find('.on').exists() || sharer.text().includes('On')).toBe(true)
   })
 })
 

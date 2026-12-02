@@ -108,26 +108,67 @@ export function saveUpdateTimes(dataDir: string, v: Record<string, string>): voi
   writeAtomic(updateTimesFile(dataDir), JSON.stringify(v, null, 2))
 }
 
-/**
- * The newest complete unpacked copy (<dir>/<id>/<version>_0 with a manifest.json), or null. Leftovers from an
- * interrupted install (temp uuid folders, version folders without a manifest) are removed so the next download can
- * rename into place (ENOTEMPTY otherwise).
- */
-export function readyCopy(extDir: string, id: string): string | null {
+/** The newest complete unpacked copy (<dir>/<id>/<version>_0 with a manifest.json), or null. Read-only. */
+export function findReadyCopy(extDir: string, id: string): string | null {
   const root = join(extDir, id)
   if (!existsSync(root)) return null
   let best: { path: string; v: number[] } | null = null
   for (const name of readdirSync(root)) {
     const path = join(root, name)
     const m = /^(\d+(?:\.\d+)*)_0$/.exec(name)
-    if (!m || !existsSync(join(path, 'manifest.json'))) {
-      rmSync(path, { recursive: true, force: true })
-      continue
-    }
+    if (!m || !existsSync(join(path, 'manifest.json'))) continue
     const v = m[1].split('.').map(Number)
     if (!best || compareVersions(v, best.v) > 0) best = { path, v }
   }
   return best?.path ?? null
+}
+
+/**
+ * Removes leftovers of an interrupted install (temp uuid folders, version folders without a manifest) so the next
+ * download can rename into place (ENOTEMPTY otherwise). Only the fetcher calls this, under its in-flight guard.
+ */
+export function cleanupLeftovers(extDir: string, id: string): void {
+  const root = join(extDir, id)
+  if (!existsSync(root)) return
+  for (const name of readdirSync(root)) {
+    const path = join(root, name)
+    if (!/^\d+(?:\.\d+)*_0$/.test(name) || !existsSync(join(path, 'manifest.json'))) rmSync(path, { recursive: true, force: true })
+  }
+}
+
+/** The url when it is http: or https:, else null: the only kind an extension may hand to the browser. */
+export function safeExternalUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  try {
+    const u = new URL(raw)
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : null
+  } catch {
+    return null
+  }
+}
+
+/** Extensions are loaded per session: the wanted set is the union over every account on this account's partition. */
+export function wantedForPartition(
+  a: { id: string; shareWith?: string },
+  accounts: { id: string; shareWith?: string; extensions?: string[] }[],
+  installed: string[]
+): string[] {
+  const key = a.shareWith ?? a.id
+  const out = new Set<string>()
+  for (const x of accounts) if ((x.shareWith ?? x.id) === key) for (const id of enabledFor(x, installed)) out.add(id)
+  return [...out]
+}
+
+/** The account a toggle may change: only a host (not a sharer) owns the setting; null otherwise or when unknown. */
+export function toggleHost<T extends { id: string; shareWith?: string }>(accounts: T[], id: string): T | null {
+  const a = accounts.find((x) => x.id === id)
+  return a && !a.shareWith ? a : null
+}
+
+/** Validates the accounts:extension call: app sender, string account id, 32-letter extension id, boolean on. */
+export function parseToggle(fromApp: boolean, id: unknown, extId: unknown, on: unknown): { id: string; extId: string; on: boolean } | null {
+  if (!fromApp || typeof id !== 'string' || typeof extId !== 'string' || !/^[a-p]{32}$/.test(extId) || typeof on !== 'boolean') return null
+  return { id, extId, on }
 }
 
 /** Parsed manifest.json of an unpacked extension; {} when missing or unreadable. */
@@ -183,7 +224,7 @@ export function listInstalled(extDir: string): InstalledExtension[] {
   const out: InstalledExtension[] = []
   for (const id of readdirSync(extDir)) {
     if (!/^[a-p]{32}$/.test(id)) continue
-    const path = readyCopy(extDir, id)
+    const path = findReadyCopy(extDir, id)
     if (!path) continue
     out.push({ id, name: manifestName(path) || id, version: path.split('/').pop()!.replace(/_0$/, ''), path })
   }
@@ -197,14 +238,22 @@ export function listInstalled(extDir: string): InstalledExtension[] {
  */
 export function createExtensionFetcher(extDir: string, download: (id: string, dir: string) => Promise<string>) {
   const inFlight = new Map<string, Promise<string>>()
-  return (id: string, force = false): Promise<string> => {
-    const ready = force || inFlight.has(id) ? null : readyCopy(extDir, id)
+  const fetch = (id: string, force = false): Promise<string> => {
+    const ready = force || inFlight.has(id) ? null : findReadyCopy(extDir, id)
     if (ready) return Promise.resolve(ready)
     let p = inFlight.get(id)
     if (!p) {
-      p = download(id, extDir).finally(() => inFlight.delete(id))
+      p = (async () => {
+        cleanupLeftovers(extDir, id)
+        return download(id, extDir)
+      })().finally(() => inFlight.delete(id))
       inFlight.set(id, p)
     }
     return p
   }
+  /** Resolves once no download of this id is running (success or failure). */
+  fetch.idle = async (id: string): Promise<void> => {
+    while (inFlight.has(id)) await inFlight.get(id)!.then(() => undefined, () => undefined)
+  }
+  return fetch
 }

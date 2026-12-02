@@ -23,7 +23,7 @@ import { createBlockState, shieldMenuItems } from './blockstate'
 import { createDispatcher } from './webrequest'
 import { ElectronChromeExtensions } from 'electron-chrome-extensions'
 import { downloadExtension } from 'electron-chrome-web-store'
-import { actionClick, checkExtensionUpdates, createExtensionFetcher, enabledFor, extensionsDir, listInstalled, loadUpdateTimes, parseExtensionId, readManifest, saveUpdateTimes, toggled, type ExtensionUpdate } from './extensions'
+import { actionClick, checkExtensionUpdates, createExtensionFetcher, extensionsDir, listInstalled, loadUpdateTimes, parseExtensionId, parseToggle, readManifest, safeExternalUrl, saveUpdateTimes, toggled, toggleHost, wantedForPartition, type ExtensionUpdate } from './extensions'
 import { appendEvent, LOGIN_COOKIES, lostLogins } from './events'
 import { parseWaPage, readDirSafe, storeHasData, waStorePath, whatsappLoggedIn, WA_PAGE_SCRIPT, type WaPage } from './whatsapp'
 import { writeAtomic } from './atomic'
@@ -520,6 +520,16 @@ const fetchExtension = createExtensionFetcher(extensionsDir(dir), downloadExtens
 // One load per session and extension at a time.
 const extLoading = new WeakMap<Electron.Session, Map<string, Promise<unknown>>>()
 let onExtChange: () => void = () => {}
+/** Extension-requested urls: http(s) only reach the browser; anything else is dropped and logged. */
+function extOpen(raw: unknown): void {
+  if (!raw) return
+  const u = safeExternalUrl(raw)
+  if (u) void shell.openExternal(u)
+  else {
+    console.error('[guisedesk] extension url dropped (not http/https)')
+    appendEvent(dir, 'extension url dropped (not http/https)')
+  }
+}
 function extApiFor(ses: Electron.Session): ElectronChromeExtensions {
   let x = extSessions.get(ses)
   if (!x) {
@@ -527,12 +537,12 @@ function extApiFor(ses: Electron.Session): ElectronChromeExtensions {
       session: ses,
       // An extension asking for a tab or window (changelog, checkout) opens in the browser; GuiseDesk has no tabs.
       createTab: async (d) => {
-        if (d.url) void shell.openExternal(String(d.url))
+        extOpen(d.url)
         throw new Error('tabs are not supported')
       },
       createWindow: async (d) => {
         const u = Array.isArray(d.url) ? d.url[0] : d.url
-        if (u) void shell.openExternal(String(u))
+        extOpen(u)
         throw new Error('windows are not supported')
       }
     })
@@ -544,7 +554,7 @@ function extApiFor(ses: Electron.Session): ElectronChromeExtensions {
 const installedIds = () => listInstalled(extensionsDir(dir)).map((x) => x.id)
 /** Loads the account's turned-on extensions into its session (downloads on first use); unloads the ones turned off. */
 async function applyExtensions(a: Account, wc: Electron.WebContents, win?: Electron.BaseWindow): Promise<boolean> {
-  const want = enabledFor(a, installedIds())
+  const want = wantedForPartition(a, loadAccounts(dir), installedIds())
   const ses = wc.session
   const sx = ses.extensions
   if (!want.length && !sx.getAllExtensions().length) return false
@@ -753,7 +763,7 @@ function viewFor(a: Account): WebContentsView {
     // The proxy (D63) is in place before anything loads; a shared login uses its host's proxy.
     void configureProxy(ses, proxyFor(a)).then(() => {
       if (wc.isDestroyed()) return
-      if (enabledFor(a, installedIds()).length) void applyExtensions(a, wc, mainWin).finally(() => !wc.isDestroyed() && wc.loadURL(start))
+      if (wantedForPartition(a, loadAccounts(dir), installedIds()).length) void applyExtensions(a, wc, mainWin).finally(() => !wc.isDestroyed() && wc.loadURL(start))
       else wc.loadURL(start)
     })
     views.set(a.id, v)
@@ -1958,6 +1968,7 @@ function createWindow(): BrowserWindow {
   })
   gipc.handle('ext:remove', async (e: { sender: { id: number } }, id: string) => {
     if (!fromApp(e) || typeof id !== 'string' || !/^[a-p]{32}$/.test(id)) return extList()
+    await fetchExtension.idle(id)
     for (const a of accounts) if (a.extensions?.includes(id)) accounts = orderedAccounts(setExtensions(dir, a.id, toggled(a.extensions, id, false)))
     for (const [aid, v] of views) {
       if (v.webContents.isDestroyed()) continue
@@ -1973,20 +1984,24 @@ function createWindow(): BrowserWindow {
   })
   // On or off for one account: saved, loaded or unloaded in the live session, and the page reloads.
   const setAccountExtension = async (id: string, extId: string, on: boolean) => {
-    const a0 = accounts.find((a) => a.id === id)
+    const a0 = toggleHost(accounts, id)
     if (!a0 || !installedIds().includes(extId)) return
     accounts = orderedAccounts(setExtensions(dir, id, toggled(a0.extensions, extId, on)))
-    const v = views.get(id)
-    const held = owner.get(v?.webContents.id ?? -1)
-    const a = accounts.find((x) => x.id === id)!
-    if (held) held.extensions = a.extensions
-    if (v && !v.webContents.isDestroyed()) {
-      await applyExtensions(held ?? a, v.webContents, win)
-      v.webContents.reload()
+    // Extensions live in the session: the host's change reaches every account on the partition.
+    for (const m of onPartition(a0, accounts)) {
+      const v = views.get(m.id)
+      const held = owner.get(v?.webContents.id ?? -1)
+      const a = accounts.find((x) => x.id === m.id)!
+      if (held) held.extensions = a.extensions
+      if (v && !v.webContents.isDestroyed()) {
+        await applyExtensions(held ?? a, v.webContents, win)
+        v.webContents.reload()
+      }
     }
   }
-  gipc.handle('accounts:extension', async (_e: unknown, id: string, extId: string, on: boolean) => {
-    if (typeof extId === 'string') await setAccountExtension(id, extId, !!on)
+  gipc.handle('accounts:extension', async (e: { sender: { id: number } }, id: string, extId: string, on: boolean) => {
+    const t = parseToggle(fromApp(e), id, extId, on)
+    if (t) await setAccountExtension(t.id, t.extId, t.on)
     return snapshot()
   })
   // Puzzle button in the top bar: a native menu (it draws above the page) with every installed extension.
@@ -1995,11 +2010,12 @@ function createWindow(): BrowserWindow {
     if (!a) return
     const v = views.get(a.id)
     const list = extList()
-    const on = new Set(a.extensions ?? [])
+    const host = accounts.find((x) => x.id === a.shareWith) ?? a
+    const on = new Set(host.extensions ?? [])
     const items: Electron.MenuItemConstructorOptions[] = list.length
       ? list.flatMap((x) => [
           { label: x.name, enabled: on.has(x.id) && !!v, click: () => v && activateExtension(v.webContents, x.id, win) },
-          { label: `On for ${a.label}`, type: 'checkbox' as const, checked: on.has(x.id), click: () => void setAccountExtension(a.id, x.id, !on.has(x.id)).then(onExtChange) },
+          { label: a.shareWith ? `Set on ${host.label}` : `On for ${a.label}`, type: 'checkbox' as const, enabled: !a.shareWith, checked: on.has(x.id), click: () => void setAccountExtension(a.id, x.id, !on.has(x.id)).then(onExtChange) },
           { type: 'separator' as const }
         ])
       : [{ label: 'No extensions yet', enabled: false }, { type: 'separator' as const }]
