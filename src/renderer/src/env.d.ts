@@ -253,9 +253,13 @@ interface Window {
     pickDownloadsDir(): Promise<string | undefined>
     /** Ad and pop-up blocking (D45): both on by default; setBlocking saves and applies (ads reload the open views). */
     blocking(): Promise<{ ads: boolean; popups: boolean }>
-    /** Shared Google sign-in (D47): one Google login for every account. On by default. */
-    googleShare(): Promise<boolean>
-    setGoogleShare(on: boolean): Promise<boolean>
+    /** Sign-in identities (D64): saved provider logins; accounts link to at most one per provider. */
+    identities(): Promise<{ id: string; provider: string; label: string; state: 'signed-in' | 'signed-out'; createdAt: number }[]>
+    createIdentity(provider: string): Promise<{ id: string; partition: string } | { error: string }>
+    renameIdentity(id: string, label: string): Promise<{ ok: true } | { error: string }>
+    linkIdentity(accountId: string, provider: string, identityId: string | null): Promise<{ ok: true } | { error: string }>
+    removeIdentity(id: string): Promise<{ ok: true } | { error: string }>
+    onIdentities(cb: (list: unknown[]) => void): void
     setBlocking(v: { ads?: boolean; popups?: boolean }): Promise<boolean>
     /** Top bar chips (D45): blocked requests per account since the view loaded, and the last dropped pop-up. */
     blockState(): Promise<BlockSnapshot>

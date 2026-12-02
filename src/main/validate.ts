@@ -1,5 +1,6 @@
 // Pure validation for the Add account form; shared by the dialog and the store (no fs, no electron).
 import { CUSTOM_PRESET_ID, presetFor } from './presets'
+import { providerOf } from './providers'
 import { shareHosts } from './sharing'
 
 export interface NewAccountInput {
@@ -50,4 +51,21 @@ export function validateNewAccount(input: NewAccountInput): Validation {
 export function checkShare(serviceId: string, shareWith: string | undefined, accounts: { id: string; serviceId: string; label: string; shareWith?: string }[]): string | null {
   if (!shareWith) return null
   return shareHosts(serviceId, accounts).some((a) => a.id === shareWith) ? null : 'That account cannot share its login'
+}
+
+/** Whether an account may be linked to (or unlinked from) an identity; null when fine, else the message. */
+export function checkLink(
+  accounts: { id: string; shareWith?: string }[],
+  identities: { id: string; provider: string }[],
+  accountId: unknown,
+  provider: unknown,
+  identityId: unknown
+): string | null {
+  if (typeof accountId !== 'string' || typeof provider !== 'string' || !(identityId === null || typeof identityId === 'string')) return 'Invalid request'
+  if (!(providerOf(provider)?.enabled === true)) return 'Unknown sign-in provider'
+  const a = accounts.find((x) => x.id === accountId)
+  if (!a) return 'Unknown account'
+  if (a.shareWith) return 'This account shares its login with another account; change the link on that one'
+  if (identityId !== null && !identities.some((i) => i.id === identityId && i.provider === provider)) return 'Unknown sign-in account'
+  return null
 }

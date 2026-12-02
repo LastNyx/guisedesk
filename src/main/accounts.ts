@@ -27,6 +27,8 @@ export interface Account {
   zoom?: number
   /** Host account id whose session partition this account uses (D36). */
   shareWith?: string
+  /** Linked sign-in identity per provider (D64). Stored on the host account; a sharer (shareWith) reads its host's. */
+  signIn?: { google?: string }
   /** Proxy address for this account's partition (D63), without credentials: `socks5://host:1080`. */
   proxy?: string
   custom?: { name: string; url: string; hosts: string[]; icon?: string }
@@ -123,6 +125,19 @@ export function setKeepDeleted(dir: string, id: string, keepDeleted: boolean): A
 /** Sets one account's Chrome extension list (D49) and returns the saved list. */
 export function setExtensions(dir: string, id: string, extensions: string[]): Account[] {
   const accounts = loadAccounts(dir).map((a) => (a.id === id ? { ...a, extensions } : a))
+  saveAccounts(dir, accounts)
+  return accounts
+}
+
+/** Sets or clears (null) one account's identity link for a provider; the caller validates with checkLink. */
+export function setSignIn(dir: string, id: string, provider: string, identityId: string | null): Account[] {
+  const accounts = loadAccounts(dir).map((a) => {
+    if (a.id !== id) return a
+    const { signIn, ...rest } = a
+    const { [provider as 'google']: _old, ...others } = signIn ?? {}
+    const next = identityId ? { ...others, [provider]: identityId } : others
+    return Object.keys(next).length ? { ...rest, signIn: next } : rest
+  })
   saveAccounts(dir, accounts)
   return accounts
 }

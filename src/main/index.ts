@@ -5,7 +5,7 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, nativeImage, powerMonitor, session, shell, WebContentsView } from 'electron'
 import { appRoot, dataDir, devUnlocked } from './paths'
-import { addAccount, IDLE_POLICIES, loadAccounts, loadDisabled, loadDnd, loadIdleMinutes, loadProxyAuth, loadQuietWorkHours, loadSchedule, loadSplit, saveProxyAuth, saveSchedule, saveSplit, saveQuietWorkHours, loadSelected, loadSidebarCollapsed, saveSidebarCollapsed, loadSidebarLayout, saveSidebarLayout, orderedAccounts, saveDnd, saveSelected, setAccountProxy, setIdlePolicy, reorderAccounts, setMuted, setBlurMedia, setBlurPart, setKeepDeleted, setExtensions, setServiceEnabled, setZoom, type Account, type SplitState } from './accounts'
+import { addAccount, IDLE_POLICIES, loadAccounts, loadDisabled, loadDnd, loadIdleMinutes, loadProxyAuth, loadQuietWorkHours, loadSchedule, loadSplit, saveProxyAuth, saveSchedule, saveSplit, saveQuietWorkHours, loadSelected, loadSidebarCollapsed, saveSidebarCollapsed, loadSidebarLayout, saveSidebarLayout, orderedAccounts, saveDnd, saveSelected, setAccountProxy, setIdlePolicy, reorderAccounts, setMuted, setBlurMedia, setBlurPart, setKeepDeleted, setExtensions, setServiceEnabled, setSignIn, setZoom, type Account, type SplitState } from './accounts'
 import { logOut, removeAccount } from './accountops'
 import { overlay } from './composite'
 import { cacheFavicon, readIcon, type Fetcher } from './favicon'
@@ -17,7 +17,7 @@ import { acceptPopupRequest, createPopups, openTarget } from './popups'
 import { signInHostAllowed, signInWindow, windowsToClose } from './signin'
 import { blockedLine, isGesture, isSignIn, loadBlocking, popupBlocked, saveBlocking, type BlockingSettings } from './blocking'
 import { createAdblock } from './adblock'
-import { createGoogleShare, loadGoogleShare, saveGoogleShare, type CookieStore } from './googleshare'
+import { createIdentities, type CookieStore } from './identities'
 import { buildInWorker, loadEngineBytes, PRELOAD_PATH } from './adengine'
 import { createBlockState, shieldMenuItems } from './blockstate'
 import { createDispatcher } from './webrequest'
@@ -217,13 +217,23 @@ const dispatcherFor = (ses: Electron.Session) => {
   return d
 }
 const blockSessions = new Set<Electron.Session>()
-// Shared Google sign-in (D47): one Google login for every account, kept in its own partition. Settings > General.
-let shareGoogle = loadGoogleShare(dir)
-let googleShare: ReturnType<typeof createGoogleShare> | undefined
-function shareGoogleLogin(ses: Electron.Session): void {
-  googleShare ??= createGoogleShare(session.fromPartition('persist:google-signin').cookies as unknown as CookieStore, () => shareGoogle, (l) => console.warn('[guisedesk] ' + l))
-  void googleShare.add(ses.cookies as unknown as CookieStore)
-}
+// Sign-in identities (D64): a provider login in its own store, mirrored only to the accounts linked to it.
+let identityEvent: (e: { type: string; identityId?: string }) => void = () => {}
+const identities = createIdentities({
+  dir,
+  cookies: (partition) => session.fromPartition(partition).cookies as unknown as CookieStore,
+  accounts: () => loadAccounts(dir),
+  saveLink: (id, provider, identityId) => void setSignIn(dir, id, provider, identityId),
+  destroy: async (partition) => {
+    const ses = session.fromPartition(partition)
+    await ses.clearStorageData().catch(() => {})
+    await ses.clearCache().catch(() => {})
+    rmSync(join(dir, 'Partitions', partition.replace(/^persist:/, '')), { recursive: true, force: true })
+  },
+  exists: (partition) => existsSync(join(dir, 'Partitions', partition.replace(/^persist:/, ''))),
+  emit: (e) => identityEvent(e),
+  log: (l) => console.warn('[guisedesk] ' + l)
+})
 function hookBlocking(ses: Electron.Session): void {
   blockSessions.add(ses)
   void adblock.setSession(ses, dispatcherFor(ses), blocking.ads)
@@ -723,7 +733,7 @@ function viewFor(a: Account): WebContentsView {
     const ses = v.webContents.session
     hookDownloads(ses)
     hookBlocking(ses)
-    shareGoogleLogin(ses)
+    identities.attach(partitionOf(a))
     ses.setPermissionRequestHandler((_wc, permission, cb) => cb(permissionAllowed(permission)))
     ses.setPermissionCheckHandler((_wc, permission) => permissionAllowed(permission))
     const preset = presetFor(a.serviceId)
@@ -1281,14 +1291,54 @@ function createWindow(): BrowserWindow {
       return { error: `Could not restore the backup: ${String((err as Error)?.message ?? err)}` }
     }
   })
-  // Shared Google sign-in (D47): Settings > General. Turning it on shares the login with every open account now.
-  gipc.handle('google-share:get', (e: { sender: { id: number } }) => (fromApp(e) ? shareGoogle : undefined))
-  gipc.handle('google-share:set', (e: { sender: { id: number } }, on: unknown) => {
-    if (!fromApp(e) || typeof on !== 'boolean') return false
-    shareGoogle = on
-    saveGoogleShare(dir, on)
-    appendEvent(dir, `google sign-in sharing ${on ? 'on' : 'off'}`)
-    return true
+  // Sign-in identities (D64-D76): list, create, rename, link/unlink an account, remove. Linking changes accounts.json.
+  identityEvent = (e) => {
+    if (win.isDestroyed()) return
+    if (e.type === 'signed-out') appendEvent(dir, `sign-in account ${e.identityId} signed out`)
+    if (isUnlocked()) win.webContents.send('identities:changed', identities.list())
+  }
+  const idOk = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(v)
+  const refreshAccounts = () => {
+    accounts = orderedAccounts(loadAccounts(dir))
+  }
+  gipc.handle('identities:list', (e: { sender: { id: number } }) => (fromApp(e) ? identities.list() : undefined))
+  gipc.handle('identities:create', async (e: { sender: { id: number } }, provider: unknown) => {
+    if (!fromApp(e) || typeof provider !== 'string') return { error: 'Invalid request' }
+    try {
+      return await identities.create(provider)
+    } catch (err) {
+      return { error: String((err as Error)?.message ?? err) }
+    }
+  })
+  gipc.handle('identities:rename', (e: { sender: { id: number } }, id: unknown, label: unknown) => {
+    if (!fromApp(e) || !idOk(id) || typeof label !== 'string') return { error: 'Invalid request' }
+    try {
+      identities.setLabel(id, label)
+      return { ok: true }
+    } catch (err) {
+      return { error: String((err as Error)?.message ?? err) }
+    }
+  })
+  gipc.handle('identities:link', async (e: { sender: { id: number } }, accountId: unknown, provider: unknown, identityId: unknown) => {
+    if (!fromApp(e) || !idOk(accountId) || typeof provider !== 'string' || !(identityId === null || idOk(identityId))) return { error: 'Invalid request' }
+    try {
+      await identities.linkAccount(accountId, provider, identityId)
+      refreshAccounts()
+      return { ok: true }
+    } catch (err) {
+      return { error: String((err as Error)?.message ?? err) }
+    }
+  })
+  gipc.handle('identities:remove', async (e: { sender: { id: number } }, id: unknown) => {
+    if (!fromApp(e) || !idOk(id)) return { error: 'Invalid request' }
+    try {
+      await identities.remove(id)
+      refreshAccounts()
+      appendEvent(dir, 'sign-in account removed')
+      return { ok: true }
+    } catch (err) {
+      return { error: String((err as Error)?.message ?? err) }
+    }
   })
   // Ad and pop-up blocking (D45): Settings > General. Ads apply to every open session at once; pop-ups to the next window.open.
   gipc.handle('blocking:get', (e: { sender: { id: number } }) => (fromApp(e) ? blocking : undefined))
@@ -2068,7 +2118,9 @@ function createWindow(): BrowserWindow {
   return win
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
+  await identities.migrate().catch((err) => console.warn('[guisedesk] sign-in migration failed:', err))
+  identities.start()
   appendEvent(dir, `start v${version} electron ${process.versions.electron}`)
   createWindow()
   // A restored backup lists extension ids, not their files: download them again in the background (D61).
