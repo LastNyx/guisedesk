@@ -147,16 +147,39 @@ export function safeExternalUrl(raw: unknown): string | null {
   }
 }
 
-/** Extensions are loaded per session: the wanted set is the union over every account on this account's partition. */
+/** Extensions are loaded per session: the wanted set is the host's own list only (a sharer's list is merged into its host on load). */
 export function wantedForPartition(
   a: { id: string; shareWith?: string },
   accounts: { id: string; shareWith?: string; extensions?: string[] }[],
   installed: string[]
 ): string[] {
-  const key = a.shareWith ?? a.id
-  const out = new Set<string>()
-  for (const x of accounts) if ((x.shareWith ?? x.id) === key) for (const id of enabledFor(x, installed)) out.add(id)
-  return [...out]
+  const host = accounts.find((x) => x.id === (a.shareWith ?? a.id))
+  return host && !host.shareWith ? enabledFor(host, installed) : []
+}
+
+/**
+ * One-time migration: a sharer's own extension list moves into its host (union, host order first) and is cleared.
+ * Returns the ids whose lists changed, or [] when nothing needs saving. A sharer whose host is missing keeps its list.
+ */
+export function mergeSharerExtensions<T extends { id: string; shareWith?: string; extensions?: string[] }>(accounts: T[]): { accounts: T[]; changed: string[] } {
+  const changed = new Set<string>()
+  const next = accounts.map((a) => ({ ...a }))
+  for (const s of next) {
+    if (!s.shareWith || !s.extensions) continue
+    const host = next.find((x) => x.id === s.shareWith && !x.shareWith)
+    if (!host) continue
+    if (s.extensions.length) {
+      const merged = [...(host.extensions ?? [])]
+      for (const id of s.extensions) if (!merged.includes(id)) merged.push(id)
+      if (merged.length !== (host.extensions ?? []).length) {
+        host.extensions = merged
+        changed.add(host.id)
+      }
+    }
+    delete s.extensions
+    changed.add(s.id)
+  }
+  return { accounts: next, changed: [...changed] }
 }
 
 /** The account a toggle may change: only a host (not a sharer) owns the setting; null otherwise or when unknown. */
@@ -238,7 +261,10 @@ export function listInstalled(extDir: string): InstalledExtension[] {
  */
 export function createExtensionFetcher(extDir: string, download: (id: string, dir: string) => Promise<string>) {
   const inFlight = new Map<string, Promise<string>>()
+  /** Ids being removed: no new download starts for them. */
+  const removing = new Set<string>()
   const fetch = (id: string, force = false): Promise<string> => {
+    if (removing.has(id)) return Promise.reject(new Error('Extension is being removed'))
     const ready = force || inFlight.has(id) ? null : findReadyCopy(extDir, id)
     if (ready) return Promise.resolve(ready)
     let p = inFlight.get(id)
@@ -254,6 +280,16 @@ export function createExtensionFetcher(extDir: string, download: (id: string, di
   /** Resolves once no download of this id is running (success or failure). */
   fetch.idle = async (id: string): Promise<void> => {
     while (inFlight.has(id)) await inFlight.get(id)!.then(() => undefined, () => undefined)
+  }
+  fetch.removing = removing
+  /** Waits for a running download of this id, at most `ms`; false (and a log line) when it did not finish in time. */
+  fetch.settle = async (id: string, ms: number, log: (line: string) => void = () => {}): Promise<boolean> => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<false>((r) => { timer = setTimeout(() => r(false), ms) })
+    const ok = await Promise.race([fetch.idle(id).then(() => true as const), timeout])
+    clearTimeout(timer)
+    if (!ok) log(`extension ${id}: download still running after ${ms} ms, removing anyway`)
+    return ok
   }
   return fetch
 }

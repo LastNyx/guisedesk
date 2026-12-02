@@ -14,7 +14,7 @@ import { presetFor, CHROME_UA } from './presets'
 import { redirectAllowed, route } from './links'
 import { candidatesFor, homesOf, pickTarget, siblingsFor } from './servicelinks'
 import { acceptPopupRequest, createPopups, openTarget } from './popups'
-import { createRefuse, pickerOptions, shouldCheckNav, signInHostAllowed, signInTarget, signInWindow, windowsToClose } from './signin'
+import { createRefuse, pickerOptions, resolvePick, shouldCheckNav, signInHostAllowed, signInTarget, signInWindow, windowsToClose } from './signin'
 import { providerForSignInUrl } from './providers'
 import { blockedLine, isGesture, isSignIn, loadBlocking, popupBlocked, saveBlocking, type BlockingSettings } from './blocking'
 import { createAdblock } from './adblock'
@@ -24,7 +24,7 @@ import { createBlockState, shieldMenuItems } from './blockstate'
 import { createDispatcher } from './webrequest'
 import { ElectronChromeExtensions } from 'electron-chrome-extensions'
 import { downloadExtension } from 'electron-chrome-web-store'
-import { actionClick, checkExtensionUpdates, createExtensionFetcher, extensionsDir, listInstalled, loadUpdateTimes, parseExtensionId, parseToggle, readManifest, safeExternalUrl, saveUpdateTimes, toggled, toggleHost, wantedForPartition, type ExtensionUpdate } from './extensions'
+import { actionClick, checkExtensionUpdates, createExtensionFetcher, extensionsDir, listInstalled, loadUpdateTimes, parseExtensionId, parseToggle, readManifest, safeExternalUrl, saveUpdateTimes, toggled, mergeSharerExtensions, toggleHost, wantedForPartition, type ExtensionUpdate } from './extensions'
 import { appendEvent, LOGIN_COOKIES, lostLogins } from './events'
 import { parseWaPage, readDirSafe, storeHasData, waStorePath, whatsappLoggedIn, WA_PAGE_SCRIPT, type WaPage } from './whatsapp'
 import { writeAtomic } from './atomic'
@@ -587,6 +587,8 @@ async function applyExtensions(a: Account, wc: Electron.WebContents, win?: Elect
   for (const e of sx.getAllExtensions()) if (!want.includes(e.id)) { sx.removeExtension(e.id); changed = true }
   for (const id of want) {
     if (sx.getExtension(id)) continue
+    // Removed (or being removed) since `want` was worked out: never fetch it again.
+    if (fetchExtension.removing.has(id) || !installedIds().includes(id)) continue
     try {
       let loads = extLoading.get(ses)
       if (!loads) extLoading.set(ses, (loads = new Map()))
@@ -1011,6 +1013,9 @@ function createWindow(): BrowserWindow {
       pushLayout()
     } else setSidebar(!sidebarCollapsed)
   }
+  // A sharer's own extension list moves into its host once (the host owns the partition's set, 08).
+  const merged = mergeSharerExtensions(loadAccounts(dir))
+  for (const id of merged.changed) setExtensions(dir, id, merged.accounts.find((x) => x.id === id)?.extensions ?? [])
   let accounts = orderedAccounts(loadAccounts(dir))
   inbox = loadInbox(dir)
   const enabled = () => accounts.filter((a) => !disabled.has(a.serviceId))
@@ -1382,8 +1387,10 @@ function createWindow(): BrowserWindow {
     if (pendingPick && !pendingPick.w.isDestroyed()) pendingPick.w.close()
     const id = ++pickSeq
     pendingPick = { id, w, held }
+    // The page closed the pop-up while the picker is open: the picker goes away. The entry stays until a newer
+    // pop-up replaces it, so an answer already on its way still saves its link.
     w.on('closed', () => {
-      if (pendingPick?.id === id) pendingPick = undefined
+      if (pendingPick?.id === id && !win.isDestroyed()) win.webContents.send('signin:pick-gone', id)
     })
     const accs = loadAccounts(dir)
     showWindow()
@@ -1398,23 +1405,18 @@ function createWindow(): BrowserWindow {
     const p = pendingPick
     if (!fromApp(e) || !p || id !== p.id) return
     pendingPick = undefined
-    const c = choice as { kind?: unknown; id?: unknown } | null
     const { w, held } = p
-    if (!c || typeof c !== 'object' || w.isDestroyed()) return void (!w.isDestroyed() && w.close())
-    try {
-      if (c.kind === 'identity' && idOk(c.id)) await identities.linkAccount(held.hostId, held.provider, c.id)
-      else if (c.kind === 'new') await identities.linkAccount(held.hostId, held.provider, (await identities.create(held.provider)).id)
-      else if (c.kind === 'none') await identities.linkAccount(held.hostId, held.provider, 'none')
-      else return void w.close()
-      refreshAccounts()
-    } catch (err) {
-      appendEvent(dir, `sign-in choice failed: ${String((err as Error)?.message ?? err)}`)
-      if (!w.isDestroyed()) w.close()
-      return
-    }
+    const out = await resolvePick(held, choice, {
+      idOk,
+      link: (h, pr, i) => identities.linkAccount(h, pr, i),
+      create: async (pr) => (await identities.create(pr)).id,
+      log: (line) => appendEvent(dir, line)
+    })
+    if (out === 'load' || out === 'none') refreshAccounts()
     if (w.isDestroyed()) return
+    if (out === 'close' || out === 'failed') return void w.close()
     // The pop-up started loading before the choice; load it again so it sees the login that was just copied in.
-    if (c.kind !== 'none') await w.webContents.loadURL(held.url).catch(() => {})
+    if (out === 'load') await w.webContents.loadURL(held.url).catch(() => {})
     if (!w.isDestroyed()) w.show()
   })
   // "Sign in again" (D71): the provider's own page on the signed-out identity's store; the login seeds the group again.
@@ -1807,6 +1809,13 @@ function createWindow(): BrowserWindow {
     }
     accounts = orderedAccounts(loadAccounts(dir))
     if (removedKey && !accounts.some((a) => partitionKey(a) === removedKey)) saveProxyAuth(dir, removedKey, undefined)
+    // The partition's extension set is the host's alone: re-apply it for the accounts that stay on it.
+    if (removedKey) {
+      for (const m of accounts.filter((x) => partitionKey(x) === removedKey)) {
+        const v = views.get(m.id)
+        if (v && !v.webContents.isDestroyed()) void applyExtensions(owner.get(v.webContents.id) ?? m, v.webContents, win)
+      }
+    }
     // The removed account's inbox rows go with it (D64).
     inbox = inbox.filter((i) => accounts.some((a) => a.id === i.accountId))
     saveInbox(dir, inbox)
@@ -2084,17 +2093,22 @@ function createWindow(): BrowserWindow {
   })
   gipc.handle('ext:remove', async (e: { sender: { id: number } }, id: string) => {
     if (!fromApp(e) || typeof id !== 'string' || !/^[a-p]{32}$/.test(id)) return extList()
-    await fetchExtension.idle(id)
-    for (const a of accounts) if (a.extensions?.includes(id)) accounts = orderedAccounts(setExtensions(dir, a.id, toggled(a.extensions, id, false)))
-    for (const [aid, v] of views) {
-      if (v.webContents.isDestroyed()) continue
-      const sx = v.webContents.session.extensions
-      if (sx.getExtension(id)) { sx.removeExtension(id); v.webContents.reload() }
-      const held = owner.get(v.webContents.id)
-      if (held) held.extensions = accounts.find((x) => x.id === aid)?.extensions
+    fetchExtension.removing.add(id)
+    try {
+      await fetchExtension.settle(id, 60_000, (line) => appendEvent(dir, line))
+      for (const a of accounts) if (a.extensions?.includes(id)) accounts = orderedAccounts(setExtensions(dir, a.id, toggled(a.extensions, id, false)))
+      for (const [aid, v] of views) {
+        if (v.webContents.isDestroyed()) continue
+        const sx = v.webContents.session.extensions
+        if (sx.getExtension(id)) { sx.removeExtension(id); v.webContents.reload() }
+        const held = owner.get(v.webContents.id)
+        if (held) held.extensions = accounts.find((x) => x.id === aid)?.extensions
+      }
+      rmSync(join(extensionsDir(dir), id), { recursive: true, force: true })
+      appendEvent(dir, `extension removed ${id}`)
+    } finally {
+      fetchExtension.removing.delete(id)
     }
-    rmSync(join(extensionsDir(dir), id), { recursive: true, force: true })
-    appendEvent(dir, `extension removed ${id}`)
     onExtChange()
     return extList()
   })

@@ -479,3 +479,45 @@ describe("'none' (Just this account)", () => {
     expect(t.events.some((e) => e.type === 'login')).toBe(false)
   })
 })
+
+describe('link clears the account cookies first (08)', () => {
+  async function run(from: 'none' | 'unlinked', signedOut: boolean) {
+    const accounts = [acc('a', from === 'none' ? { signIn: { google: 'none' } } : {}), acc('b')]
+    const t = setup(accounts)
+    const made = await t.eng.create('google')
+    await t.eng.linkAccount('b', 'google', made.id)
+    if (signedOut) await signOutIdentity(t, made.id)
+    t.cookies(part(accounts[0])).jar.set('.google.com|/|SID', { ...SID, value: 'own' })
+    t.cookies(part(accounts[0])).jar.set('.google.com|/|HSID', { ...SID, name: 'HSID', value: 'own' })
+    await t.eng.linkAccount('a', 'google', made.id)
+    await tick()
+    return { t, made, accounts }
+  }
+  async function signOutIdentity(t: ReturnType<typeof setup>, id: string) {
+    // an expiry in the identity's own store with no login left signs it out
+    const s = t.cookies(`persist:idp-${id}`)
+    s.signOut(SID)
+    await tick()
+    await tick()
+  }
+  for (const from of ['none', 'unlinked'] as const)
+    for (const signedOut of [false, true])
+      it(`${from} account with its own SID -> ${signedOut ? 'signed-out' : 'new signed-in'} identity: the SID never spreads`, async () => {
+        const { t, made, accounts } = await run(from, signedOut)
+        expect(t.eng.list().find((i) => i.id === made.id)!.state).toBe(signedOut ? 'signed-out' : 'signed-in')
+        expect(t.cookies(part(accounts[0])).names()).toEqual([])
+        expect(t.cookies(part(accounts[1])).names()).toEqual([])
+        expect(t.cookies(`persist:idp-${made.id}`).names()).toEqual([])
+      })
+  it('switching from another identity still clears the old login', async () => {
+    const accounts = [acc('a')]
+    const t = setup(accounts)
+    const i1 = await t.eng.create('google')
+    const i2 = await t.eng.create('google')
+    t.cookies(`persist:idp-${i1.id}`).jar.set('.google.com|/|SID', SID)
+    await t.eng.linkAccount('a', 'google', i1.id)
+    expect(t.cookies(part(accounts[0])).names()).toEqual(['SID'])
+    await t.eng.linkAccount('a', 'google', i2.id)
+    expect(t.cookies(part(accounts[0])).names()).toEqual([])
+  })
+})

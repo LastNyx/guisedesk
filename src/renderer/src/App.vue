@@ -205,6 +205,11 @@ onMounted(async () => {
     signing.value = r
     syncDialog()
   })
+  window.guisedesk.onSignInGone?.((id) => {
+    if (signing.value?.id !== id) return
+    signing.value = undefined
+    syncDialog()
+  })
   // Ctrl+K (D59) from main, whether focus was in the window or a service view.
   window.guisedesk.onSwitcher?.(() => openSwitcher())
   // F1 (D60) from main: the cheat sheet, over whatever else is open.

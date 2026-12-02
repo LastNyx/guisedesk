@@ -266,6 +266,8 @@ interface Window {
     signInAgain(id: string): void
     /** A held sign-in pop-up asks which identity to use (D67); answer with chooseSignIn. */
     onSignInPick(cb: (r: { id: number; account: string; provider: string; options: { id: string; label: string; state: 'signed-in' | 'signed-out'; proxyDiffers: boolean }[] }) => void): void
+    /** The held pop-up was closed by its page while the picker is open: close the picker (no answer needed). */
+    onSignInGone?(cb: (id: number) => void): void
     chooseSignIn(id: number, choice: { kind: 'identity'; id: string } | { kind: 'new' } | { kind: 'none' } | null): void
     setBlocking(v: { ads?: boolean; popups?: boolean }): Promise<boolean>
     /** Top bar chips (D45): blocked requests per account since the view loaded, and the last dropped pop-up. */

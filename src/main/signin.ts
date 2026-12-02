@@ -104,3 +104,30 @@ export function pickerOptions(
       return { id: i.id, label: i.label, state: i.state, proxyDiffers: others.some((a) => (proxyOf(a as never) || '') !== mine) }
     })
 }
+
+export type PickOutcome = 'load' | 'none' | 'close' | 'failed'
+
+/**
+ * Applies the renderer's answer to a held pop-up's picker (D67). The link is independent of the pop-up window: it is
+ * saved even when the page already closed the window. The result tells the caller what to do with the window, if it is still there.
+ */
+export async function resolvePick(
+  held: { hostId: string; provider: string },
+  choice: unknown,
+  d: { idOk: (v: unknown) => v is string; link: (hostId: string, provider: string, identityId: string) => Promise<void>; create: (provider: string) => Promise<string>; log?: (line: string) => void }
+): Promise<PickOutcome> {
+  const c = choice as { kind?: unknown; id?: unknown } | null
+  if (!c || typeof c !== 'object') return 'close'
+  try {
+    if (c.kind === 'identity' && d.idOk(c.id)) await d.link(held.hostId, held.provider, c.id)
+    else if (c.kind === 'new') await d.link(held.hostId, held.provider, await d.create(held.provider))
+    else if (c.kind === 'none') {
+      await d.link(held.hostId, held.provider, NO_LINK)
+      return 'none'
+    } else return 'close'
+  } catch (err) {
+    d.log?.(`sign-in choice failed: ${String((err as Error)?.message ?? err)}`)
+    return 'failed'
+  }
+  return 'load'
+}

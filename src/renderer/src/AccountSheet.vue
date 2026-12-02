@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { presetFor } from '../../main/presets'
-import { parseProxy, proxyRules } from '../../main/proxy'
+import { effectiveProxy, parseProxy, proxyRules } from '../../main/proxy'
 import { effectiveChoice, SLEEP_CHOICES } from '../../main/services'
 import { pickerOptions } from '../../main/signin'
 import { onPartition } from '../../main/sharing'
@@ -72,7 +72,7 @@ const link = computed(() => hostAccount.value.signIn?.google)
 const linkLabel = computed(() => (!link.value ? 'Not linked' : link.value === 'none' ? 'This account only' : (props.identities?.find((i) => i.id === link.value)?.label ?? 'Unknown account')))
 const picking = ref(false)
 const unlinking = ref(false)
-const options = computed(() => pickerOptions([...(props.accounts ?? []), props.account], props.identities ?? [], props.account.id, 'google', (a) => (a as { proxy?: string }).proxy))
+const options = computed(() => pickerOptions([...(props.accounts ?? []), props.account], props.identities ?? [], hostAccount.value.id, 'google', (a) => effectiveProxy(a as never, [...(props.accounts ?? []), props.account] as never[])))
 function picked(c: { kind: 'identity'; id: string } | { kind: 'new' } | { kind: 'none' } | null) {
   picking.value = false
   if (c) emit('signin', c)

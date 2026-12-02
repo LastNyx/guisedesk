@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
-import { actionClick, checkExtensionUpdates, compareVersions, createExtensionFetcher, enabledFor, listInstalled, loadUpdateTimes, parseExtensionId, parseUpdateVersion, readManifest, findReadyCopy, cleanupLeftovers, safeExternalUrl, wantedForPartition, toggleHost, parseToggle, saveUpdateTimes, toggled, updateCheckUrl } from '../src/main/extensions'
+import { actionClick, checkExtensionUpdates, compareVersions, createExtensionFetcher, enabledFor, listInstalled, loadUpdateTimes, parseExtensionId, parseUpdateVersion, readManifest, findReadyCopy, cleanupLeftovers, safeExternalUrl, mergeSharerExtensions, wantedForPartition, toggleHost, parseToggle, saveUpdateTimes, toggled, updateCheckUrl } from '../src/main/extensions'
 import { appendEvent, lostLogins } from '../src/main/events'
 import SettingsExtensions from '../src/renderer/src/SettingsExtensions.vue'
 
@@ -292,17 +292,58 @@ describe('extension fixes (04)', () => {
     await failing.idle('b'.repeat(32))
     expect(await f).toBe('failed')
   })
-  it('wanted set per partition is the union over host and sharers', () => {
+  it('wanted set per partition is the host list only (08)', () => {
     const A = WAWP, B = 'b'.repeat(32)
     const accs = [
       { id: 'ig', extensions: [A] },
       { id: 'th', shareWith: 'ig', extensions: [B] },
       { id: 'other', extensions: [B] }
     ]
-    expect(wantedForPartition(accs[0], accs, [A, B]).sort()).toEqual([A, B].sort())
-    expect(wantedForPartition(accs[1], accs, [A, B]).sort()).toEqual([A, B].sort())
+    expect(wantedForPartition(accs[0], accs, [A, B])).toEqual([A])
+    expect(wantedForPartition(accs[1], accs, [A, B])).toEqual([A])
     expect(wantedForPartition(accs[2], accs, [A, B])).toEqual([B])
-    expect(wantedForPartition(accs[0], accs, [A])).toEqual([A])
+    expect(wantedForPartition(accs[0], accs, [B])).toEqual([])
+  })
+  it('a sharer own list is merged into its host once and cleared (08)', () => {
+    const A = WAWP, B = 'b'.repeat(32)
+    const accs = [
+      { id: 'ig', extensions: [A] },
+      { id: 'th', shareWith: 'ig', extensions: [A, B] },
+      { id: 'orphan', shareWith: 'gone', extensions: [B] },
+      { id: 'plain' }
+    ]
+    const r = mergeSharerExtensions(accs)
+    expect(r.accounts[0].extensions).toEqual([A, B])
+    expect('extensions' in r.accounts[1]).toBe(false)
+    expect(r.accounts[2].extensions).toEqual([B])
+    expect(r.changed.sort()).toEqual(['ig', 'th'])
+    expect(accs[1].extensions).toEqual([A, B])
+    const again = mergeSharerExtensions(r.accounts)
+    expect(again.changed).toEqual([])
+  })
+  it('remove: no new download for an id being removed; settle gives up after the timeout and logs (08)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'extr-'))
+    const id = 'c'.repeat(32)
+    let calls = 0
+    let release!: () => void
+    const download = vi.fn(async () => { calls++; await new Promise<void>((r) => (release = r)); return join(root, 'x') })
+    const fetch = createExtensionFetcher(root, download)
+    const first = fetch(id).catch(() => 'x')
+    fetch.removing.add(id)
+    await expect(fetch(id)).rejects.toThrow(/removed/)
+    expect(calls).toBe(1)
+    const lines: string[] = []
+    vi.useFakeTimers()
+    const done = fetch.settle(id, 60_000, (l) => lines.push(l))
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(await done).toBe(false)
+    vi.useRealTimers()
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain(id)
+    release()
+    await first
+    expect(await fetch.settle(id, 60_000)).toBe(true)
+    fetch.removing.delete(id)
   })
   it('a sharer cannot toggle; the host can', () => {
     const accs = [{ id: 'ig' }, { id: 'th', shareWith: 'ig' }]

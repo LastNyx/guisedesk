@@ -201,6 +201,7 @@ if (service) {
   removeIdentity: (id: string) => ipcRenderer.invoke('identities:remove', id),
   signInAgain: (id: string) => ipcRenderer.send('identities:again', id),
   onSignInPick: (cb: (r: unknown) => void) => ipcRenderer.on('signin:pick', (_e, r) => cb(r)),
+  onSignInGone: (cb: (id: number) => void) => ipcRenderer.on('signin:pick-gone', (_e, id) => cb(id)),
   chooseSignIn: (id: number, choice: unknown) => ipcRenderer.send('signin:picked', id, choice),
   onIdentities: (cb: (list: unknown[]) => void) => ipcRenderer.on('identities:changed', (_e, l) => cb(l)),
   setBlocking: (v: { ads?: boolean; popups?: boolean }) => ipcRenderer.invoke('blocking:set', v),

@@ -267,15 +267,12 @@ export function createIdentities(deps: IdentityDeps) {
       const current = (a.signIn as Record<string, string | undefined> | undefined)?.[provider] ?? null
       if (current === identityId) return
       const ses = deps.cookies(partitionOf(a))
-      if (current && current !== NO_LINK) await clearProvider(ses, provider)
+      const i = identityId && identityId !== NO_LINK ? find(identityId) : undefined
+      // Whatever login the session holds (an old link's, a 'none' account's own, or a signed-out account's) goes before
+      // it joins a group, so it can never reach the store or the other members.
+      if ((current && current !== NO_LINK) || i) await clearProvider(ses, provider)
       deps.saveLink(accountId, provider, identityId)
-      const i = identityId ? find(identityId) : undefined
-      if (i) {
-        if (i.state === 'signed-in') {
-          await clearProvider(ses, provider) // the account takes the identity's login, not a mix
-          await copyAll(deps.cookies(identityPartition(i.id)), ses, i)
-        }
-      }
+      if (i && i.state === 'signed-in') await copyAll(deps.cookies(identityPartition(i.id)), ses, i) // the account takes the identity's login, not a mix
       emit({ type: 'changed' })
     },
 
