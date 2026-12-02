@@ -10,6 +10,7 @@ import QuickSwitcher from './QuickSwitcher.vue'
 import ResetScreen from './ResetScreen.vue'
 import Settings from './Settings.vue'
 import ShortcutHelp from './ShortcutHelp.vue'
+import SignInPicker from './SignInPicker.vue'
 import SetupScreen from './SetupScreen.vue'
 import Sidebar from './Sidebar.vue'
 import SplitDivider from './SplitDivider.vue'
@@ -57,6 +58,10 @@ const proxyError = ref('')
 const settingsTab = ref<string | undefined>()
 // An external link that matches several accounts (D40): main asks, we answer once. Main detaches the view while it is open.
 const choosing = ref<LinkChoice | undefined>()
+// Sign-in identities (D64) and a held sign-in pop-up waiting for its picker answer (D67).
+type SignInChoice = { kind: 'identity'; id: string } | { kind: 'new' } | { kind: 'none' } | null
+const idents = ref<{ id: string; provider: string; label: string; state: 'signed-in' | 'signed-out' }[]>([])
+const signing = ref<Parameters<Parameters<Window['guisedesk']['onSignInPick']>[0]>[0] | undefined>()
 // Ctrl+K quick switcher (D59): a modal over the app; main detaches the service view while any layer is open.
 const switcherOpen = ref(false)
 // F1 / ? shortcut cheat sheet (D60): the last, topmost layer.
@@ -79,6 +84,7 @@ async function loadAccounts() {
   if (box) inbox.value = box
   const b = await window.guisedesk.blockState?.()
   if (b) block.value = b
+  idents.value = (await window.guisedesk.identities?.()) ?? []
 }
 
 function wipe() {
@@ -89,6 +95,8 @@ function wipe() {
   adding.value = false
   addError.value = ''
   choosing.value = undefined
+  signing.value = undefined
+  idents.value = []
   disabled.value = []
   settingsOpen.value = false
   sheetId.value = undefined
@@ -102,7 +110,7 @@ function wipe() {
 
 // Any layer that must have the service view off the window (D59): Settings, Add account, the link chooser, the dialogs.
 function overlayOpen(): boolean {
-  return settingsOpen.value || adding.value || !!choosing.value || switcherOpen.value || helpOpen.value || inboxOpen.value
+  return settingsOpen.value || adding.value || !!choosing.value || !!signing.value || switcherOpen.value || helpOpen.value || inboxOpen.value
 }
 function syncDialog() {
   window.guisedesk.dialog(overlayOpen())
@@ -124,6 +132,7 @@ function onEsc(e: KeyboardEvent) {
   else if (inboxOpen.value) closeInbox()
   else if (switcherOpen.value) closeSwitcher()
   else if (choosing.value) chosen(null)
+  else if (signing.value) signPicked(null)
   else if (adding.value) closeAdd()
   else if (sheetId.value) sheetId.value = undefined
   else if (settingsOpen.value) closeSettings()
@@ -184,6 +193,16 @@ onMounted(async () => {
   window.guisedesk.onLinkChoose((r) => {
     if (lockInfo.value.state !== 'unlocked') return
     choosing.value = r
+    syncDialog()
+  })
+  window.guisedesk.onIdentities?.((l) => {
+    idents.value = l as typeof idents.value
+    // Links live on the account rows; a link made from the picker or removed with an identity changes them too.
+    void window.guisedesk.state().then((s) => (accounts.value = s.accounts))
+  })
+  window.guisedesk.onSignInPick?.((r) => {
+    if (lockInfo.value.state !== 'unlocked') return
+    signing.value = r
     syncDialog()
   })
   // Ctrl+K (D59) from main, whether focus was in the window or a service view.
@@ -437,6 +456,28 @@ function chosen(choice: string | null) {
   syncDialog()
 }
 
+function signPicked(choice: SignInChoice) {
+  if (!signing.value) return
+  window.guisedesk.chooseSignIn(signing.value.id, choice)
+  signing.value = undefined
+  syncDialog()
+}
+
+/** The account sheet's Google sign-in field (D67): link, switch, make it "this account only", or unlink. */
+async function sheetSignIn(accountId: string, c: SignInChoice | { kind: 'unlink' }) {
+  if (!c) return
+  let target: string | null = null
+  if (c.kind === 'identity') target = c.id
+  else if (c.kind === 'none') target = 'none'
+  else if (c.kind === 'new') {
+    const r = await window.guisedesk.createIdentity('google')
+    if ('error' in r) return
+    target = r.id
+  }
+  await window.guisedesk.linkIdentity(accountId, 'google', target)
+  accounts.value = (await window.guisedesk.state()).accounts
+}
+
 function openAdd() {
   adding.value = true
   syncDialog()
@@ -477,6 +518,8 @@ async function add(input: Parameters<Window['guisedesk']['add']>[0]) {
       :account="sheetAccount"
       :accounts="accounts"
       :proxy-error="proxyError"
+      :identities="idents"
+      @signin="(c) => sheetSignIn(sheetAccount!.id, c)"
       @policy="(v) => setPolicy(sheetAccount!.id, v)"
       @mute="(m) => mute(sheetAccount!.id, m)"
       @blur="(on) => setBlur(sheetAccount!.id, on)"
@@ -487,6 +530,7 @@ async function add(input: Parameters<Window['guisedesk']['add']>[0]) {
       @remove="removeAccount(sheetAccount!.id)"
       @done="sheetId = undefined"
     />
+    <SignInPicker v-if="signing" :account="signing.account" :provider="signing.provider === 'google' ? 'Google' : signing.provider" :options="signing.options" @choose="signPicked" />
     <LinkChooser v-if="choosing" :url="choosing.url" :candidates="choosing.candidates" @choose="chosen" />
     <AddAccount v-if="adding" :accounts="accounts" :server-error="addError" @add="add" @cancel="closeAdd" />
     <QuickSwitcher v-if="switcherOpen" :accounts="shown" @choose="pickSwitcher" @close="closeSwitcher" />

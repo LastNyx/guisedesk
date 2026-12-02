@@ -2,8 +2,9 @@
 import { computed, onMounted, ref } from 'vue'
 import { version } from '../../../package.json'
 import BackupDialog from './BackupDialog.vue'
+import SettingsSignIn from './SettingsSignIn.vue'
 
-const props = defineProps<{ update: UpdateInfo }>()
+const props = defineProps<{ update: UpdateInfo; accounts?: AccountRow[] }>()
 const emit = defineEmits<{ check: []; apply: []; shortcuts: [] }>()
 const status = computed(() => {
   const u = props.update
@@ -90,6 +91,10 @@ const backupMode = ref<'export' | 'restore' | undefined>()
         <span class="t"><b>Block pop-ups</b><span>Windows a page opens without a click, and ad pages, are dropped. Middle-click and sign-in windows still open.</span></span>
         <button class="tg" :class="{ on: block.popups }" role="switch" :aria-checked="block.popups" aria-label="Block pop-ups" @click="toggleBlock('popups')"></button>
       </div>
+    </div>
+    <div class="card">
+      <h4>Sign-in accounts</h4>
+      <SettingsSignIn :accounts="accounts" />
     </div>
     <div class="card">
       <h4>Keyboard</h4>

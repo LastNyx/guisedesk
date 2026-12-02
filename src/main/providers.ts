@@ -48,3 +48,16 @@ export function isProviderCookie(provider: string, domain: string | undefined): 
 
 /** google.com and its subdomains (accounts.google.com); never look-alikes such as google.com.evil.io. */
 export const isGoogleCookie = (domain: string | undefined): boolean => isProviderCookie('google', domain)
+
+/** The provider whose sign-in page this pop-up url is (exact https host), if any. */
+export function providerForSignInUrl(url: string): string | undefined {
+  let u: URL
+  try {
+    u = new URL(url)
+  } catch {
+    return undefined
+  }
+  if (u.protocol !== 'https:') return undefined
+  const h = u.hostname.toLowerCase()
+  return Object.values(PROVIDERS).find((p) => p.enabled && p.signInHosts.includes(h))?.id
+}

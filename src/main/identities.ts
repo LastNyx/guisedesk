@@ -9,7 +9,7 @@ import type { Account } from './accounts'
 import { writeAtomic } from './atomic'
 import { onPartition, partitionOf } from './sharing'
 import { isGoogleCookie, isProviderCookie, PROVIDERS, providerOf } from './providers'
-import { checkLink } from './validate'
+import { checkLink, NO_LINK } from './validate'
 
 export { isGoogleCookie, isProviderCookie, PROVIDERS, providerOf }
 
@@ -82,7 +82,19 @@ export function linkedIdentity(accounts: Pick<Account, 'id' | 'shareWith' | 'sig
   return (host?.signIn as Record<string, string | undefined> | undefined)?.[provider]
 }
 
-export type IdentityEvent = { type: 'signed-out'; identityId: string } | { type: 'changed' }
+export type IdentityEvent = { type: 'signed-out'; identityId: string } | { type: 'login'; identityId: string } | { type: 'changed' }
+
+/** D75: a label GuiseDesk made itself ("Google 2"); only these are replaced by the detected email, never a user's own name. */
+export function isAutoLabel(label: string, provider: string): boolean {
+  const p = providerOf(provider)
+  return !!p && new RegExp(`^${p.name} \\d+$`).test(label)
+}
+
+/** First signed-in email in Google's ListAccounts reply (best effort), lower-cased. */
+export function parseListAccounts(text: string): string | undefined {
+  const m = /"gaia\.l\.a",\d+,"[^"]*","([^"@\s]+@[^"@\s]+)"/.exec(text)
+  return m ? m[1].toLowerCase() : undefined
+}
 
 export interface IdentityDeps {
   dir: string
@@ -175,6 +187,7 @@ export function createIdentities(deps: IdentityDeps) {
       emit({ type: 'changed' })
       for (const m of [...members(i), deps.cookies(identityPartition(i.id))]) if (m !== from) void quiet(copyAll(from, m, i))
     }
+    if (!removed && login && i.state === 'signed-in' && isAutoLabel(i.label, i.provider)) emit({ type: 'login', identityId: i.id })
     // Only a page signing out (it overwrites with an expired cookie) passes a removal on. A replaced value arrives
     // as its own event; logging out or removing one GuiseDesk account (explicit) keeps the login for the others.
     if (removed && cause !== 'expired_overwrite') return
@@ -207,6 +220,17 @@ export function createIdentities(deps: IdentityDeps) {
 
   const api = {
     list: (): Identity[] => list.map((i) => ({ ...i })),
+
+    /** D75: the signed-in email read from the provider; replaces the label only while it is an auto label. */
+    detected(id: string, email: string): boolean {
+      const i = find(id)
+      const t = String(email ?? '').trim().slice(0, 80)
+      if (!i || !t || !isAutoLabel(i.label, i.provider)) return false
+      i.label = t
+      persist()
+      emit({ type: 'changed' })
+      return true
+    },
 
     /** Hook the stores of every saved identity (call once at start, after migrate). */
     start(): void {
@@ -241,7 +265,7 @@ export function createIdentities(deps: IdentityDeps) {
       const current = (a.signIn as Record<string, string | undefined> | undefined)?.[provider] ?? null
       if (current === identityId) return
       const ses = deps.cookies(partitionOf(a))
-      if (current) await clearProvider(ses, provider)
+      if (current && current !== NO_LINK) await clearProvider(ses, provider)
       deps.saveLink(accountId, provider, identityId)
       const i = identityId ? find(identityId) : undefined
       if (i) {

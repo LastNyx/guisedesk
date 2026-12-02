@@ -7,6 +7,8 @@ describe('Settings > General Downloads card', () => {
   it('shows the folder and the switch; Change... picks a folder; the switch sends ask', async () => {
     const bridge = {
       prefs: async () => ({ idleLock: 10, dnd: false, startOnLogin: false }),
+      identities: async () => [],
+      onIdentities: () => {},
       downloads: vi.fn(async () => ({ dir: '/home/x/Downloads', ask: false })),
       setDownloadsAsk: vi.fn(async () => true),
       pickDownloadsDir: vi.fn(async () => '/data/files')
@@ -15,7 +17,7 @@ describe('Settings > General Downloads card', () => {
     const w = mount(SettingsGeneral, { props: { update: { state: 'none' } } })
     await flushPromises()
     const titles = w.findAll('.card h4').map((h) => h.text())
-    expect(titles).toEqual(['Startup', 'Downloads', 'Blocking', 'Keyboard', 'Backup', 'Updates'])
+    expect(titles).toEqual(['Startup', 'Downloads', 'Blocking', 'Sign-in accounts', 'Keyboard', 'Backup', 'Updates'])
     const card = w.findAll('.card')[1]
     expect(card.find('.path').text()).toBe('/home/x/Downloads')
     const sw = card.find('.tg')

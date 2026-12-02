@@ -3,21 +3,25 @@ import { computed, ref, watch } from 'vue'
 import { presetFor } from '../../main/presets'
 import { parseProxy, proxyRules } from '../../main/proxy'
 import { effectiveChoice, SLEEP_CHOICES } from '../../main/services'
+import { pickerOptions } from '../../main/signin'
 import { onPartition } from '../../main/sharing'
+import SignInPicker from './SignInPicker.vue'
 import { initials } from './initials'
 import LogoGlyph from './LogoGlyph.vue'
 import { logoStyle } from './logos'
 
 const props = defineProps<{
   account: {
-    id: string; serviceId: string; label: string; colour: string; idlePolicy?: string; muted?: boolean; blurMedia?: boolean; blurParts?: Record<string, boolean>; keepDeleted?: boolean; keeperUnavailable?: boolean; extensions?: string[]; extError?: string; shareWith?: string; proxy?: string; proxyUser?: string
+    id: string; serviceId: string; label: string; colour: string; idlePolicy?: string; muted?: boolean; blurMedia?: boolean; blurParts?: Record<string, boolean>; keepDeleted?: boolean; keeperUnavailable?: boolean; extensions?: string[]; extError?: string; shareWith?: string; proxy?: string; proxyUser?: string; signIn?: { google?: string }
     custom?: { name: string; icon?: string }
   }
-  accounts?: { id: string; serviceId: string; label: string; shareWith?: string }[]
+  accounts?: { id: string; serviceId: string; label: string; shareWith?: string; proxy?: string; signIn?: { google?: string } }[]
+  /** Saved sign-in identities (D64). */
+  identities?: { id: string; provider: string; label: string; state: 'signed-in' | 'signed-out' }[]
   /** A save error from main (the address itself is checked here first). */
   proxyError?: string
 }>()
-const emit = defineEmits<{ policy: [value: string]; mute: [muted: boolean]; blur: [on: boolean]; blurPart: [part: string, on: boolean]; keepDeleted: [on: boolean]; proxy: [value: string]; logout: []; remove: []; done: [] }>()
+const emit = defineEmits<{ policy: [value: string]; mute: [muted: boolean]; blur: [on: boolean]; blurPart: [part: string, on: boolean]; keepDeleted: [on: boolean]; proxy: [value: string]; logout: []; remove: []; done: []; signin: [choice: { kind: 'identity'; id: string } | { kind: 'new' } | { kind: 'none' } | { kind: 'unlink' }] }>()
 
 const confirming = ref(false)
 const loggedOut = ref(false)
@@ -60,6 +64,18 @@ function saveProxy() {
   emit('proxy', text)
   // Keep the sign-in out of the field after it is handed to main.
   proxyValue.value = proxyRules(p.value)
+}
+
+// Google sign-in (D67): the link lives on the host account; a sharer shows it read-only.
+const hostAccount = computed(() => host.value ?? props.account)
+const link = computed(() => hostAccount.value.signIn?.google)
+const linkLabel = computed(() => (!link.value ? 'Not linked' : link.value === 'none' ? 'This account only' : (props.identities?.find((i) => i.id === link.value)?.label ?? 'Unknown account')))
+const picking = ref(false)
+const unlinking = ref(false)
+const options = computed(() => pickerOptions([...(props.accounts ?? []), props.account], props.identities ?? [], props.account.id, 'google', (a) => (a as { proxy?: string }).proxy))
+function picked(c: { kind: 'identity'; id: string } | { kind: 'new' } | { kind: 'none' } | null) {
+  picking.value = false
+  if (c) emit('signin', c)
 }
 
 function logout() {
@@ -113,6 +129,22 @@ function logout() {
         <button class="tg" :class="{ on: account.keepDeleted }" role="switch" :aria-checked="!!account.keepDeleted" aria-label="Keep deleted messages" @click="emit('keepDeleted', !account.keepDeleted)"></button>
       </div>
       <div v-if="presetFor(account.serviceId)?.keepDeleted && account.keepDeleted && account.keeperUnavailable" class="hint warn">Deleted-message keeper unavailable (WhatsApp changed)</div>
+      <div class="lbl">Google sign-in</div>
+      <div class="signin">
+        <div class="sr">
+          <span class="t"><b class="sv">{{ linkLabel }}</b><span v-if="account.shareWith">Set on {{ host?.label ?? 'its shared login' }}</span></span>
+          <template v-if="!account.shareWith">
+            <button class="btn edit" @click="picking = true">{{ link ? 'Change...' : 'Link...' }}</button>
+            <button v-if="link && link !== 'none'" class="btn unl" @click="unlinking = true">Unlink</button>
+            <button v-else-if="link === 'none'" class="btn unl" @click="emit('signin', { kind: 'unlink' })">Reset</button>
+          </template>
+        </div>
+        <div v-if="unlinking" class="confirm">
+          <div class="err">Signs this account out of {{ linkLabel }}</div>
+          <div class="btns"><button class="btn" @click="unlinking = false">Cancel</button><button class="btn dng" @click="unlinking = false; emit('signin', { kind: 'unlink' })">Unlink</button></div>
+        </div>
+      </div>
+      <SignInPicker v-if="picking" :account="account.label" provider="Google" :options="options" @choose="picked" />
       <div v-if="account.extError" class="hint warn">Extension could not be installed: {{ account.extError }}</div>
       <div v-if="host" class="hint share">Shares login with {{ host.label }}</div>
       <div v-else-if="others.length" class="hint share">Login shared with {{ others.map((a) => a.label).join(', ') }}</div>

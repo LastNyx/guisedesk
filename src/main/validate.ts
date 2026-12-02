@@ -53,6 +53,9 @@ export function checkShare(serviceId: string, shareWith: string | undefined, acc
   return shareHosts(serviceId, accounts).some((a) => a.id === shareWith) ? null : 'That account cannot share its login'
 }
 
+/** Link value of "Just this account, don't save" (D67): the account is never asked again and never synced. */
+export const NO_LINK = 'none'
+
 /** Whether an account may be linked to (or unlinked from) an identity; null when fine, else the message. */
 export function checkLink(
   accounts: { id: string; shareWith?: string }[],
@@ -66,6 +69,6 @@ export function checkLink(
   const a = accounts.find((x) => x.id === accountId)
   if (!a) return 'Unknown account'
   if (a.shareWith) return 'This account shares its login with another account; change the link on that one'
-  if (identityId !== null && !identities.some((i) => i.id === identityId && i.provider === provider)) return 'Unknown sign-in account'
+  if (identityId !== null && identityId !== NO_LINK && !identities.some((i) => i.id === identityId && i.provider === provider)) return 'Unknown sign-in account'
   return null
 }

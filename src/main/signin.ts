@@ -3,6 +3,7 @@ import type { Account } from './accounts'
 import { isSignIn } from './blocking'
 import { sameService } from './links'
 import { EXTRA_REDIRECT_HOSTS, PROVIDERS } from './providers'
+import { NO_LINK } from './validate'
 
 /** Redirect allow-list per provider (separate from the pop-up trigger list in blocking.ts): https only, exact hosts. */
 export function providerRedirectAllowed(url: string, topFrame: boolean): boolean {
@@ -49,7 +50,7 @@ export const shouldCheckNav = (d: { isMainFrame: boolean; isSameDocument?: boole
  * Window options for a sign-in pop-up: explicit locked-down webPreferences, no preload, and the opener's partition so
  * window.opener keeps working and the login lands in the same session.
  */
-export function signInWindow(partition: string) {
+export function signInWindow(partition: string, hold = false) {
   return {
     action: 'allow' as const,
     overrideBrowserWindowOptions: {
@@ -57,6 +58,7 @@ export function signInWindow(partition: string) {
       height: 680,
       autoHideMenuBar: true,
       backgroundColor: '#ffffff',
+      ...(hold ? { show: false } : {}),
       webPreferences: { partition, sandbox: true, contextIsolation: true, nodeIntegration: false }
     }
   }
@@ -65,4 +67,40 @@ export function signInWindow(partition: string) {
 /** On lock: every window except the main one whose session is an account or extension session. */
 export function windowsToClose<W extends { id: number; session: unknown }>(wins: W[], mainId: number, isAccountSession: (s: W['session']) => boolean): W[] {
   return wins.filter((w) => w.id !== mainId && isAccountSession(w.session))
+}
+
+type LinkRow = { id: string; shareWith?: string; signIn?: Record<string, string | undefined> }
+
+/** Picker or straight open (D67): only an account with no link for the provider is asked. A sharer (D36) follows its host; 'none' = never ask. */
+export function signInTarget(accounts: LinkRow[], accountId: string, provider: string): { action: 'picker' | 'open'; hostId: string } {
+  const a = accounts.find((x) => x.id === accountId)
+  if (!a) return { action: 'open', hostId: accountId }
+  const host = a.shareWith ? (accounts.find((x) => x.id === a.shareWith) ?? a) : a
+  return { action: host.signIn?.[provider] ? 'open' : 'picker', hostId: host.id }
+}
+
+export interface PickerOption {
+  id: string
+  label: string
+  state: 'signed-in' | 'signed-out'
+  /** D73: the identity's other linked accounts use a different proxy than this one. */
+  proxyDiffers: boolean
+}
+
+/** The picker's saved identities for a provider, each flagged when its other linked accounts have another proxy (D73). */
+export function pickerOptions(
+  accounts: LinkRow[],
+  identities: { id: string; provider: string; label: string; state: 'signed-in' | 'signed-out' }[],
+  hostId: string,
+  provider: string,
+  proxyOf: (a: never) => string | undefined
+): PickerOption[] {
+  const me = accounts.find((a) => a.id === hostId)
+  const mine = me ? proxyOf(me as never) || '' : ''
+  return identities
+    .filter((i) => i.provider === provider)
+    .map((i) => {
+      const others = accounts.filter((a) => a.id !== hostId && !a.shareWith && a.signIn?.[provider] === i.id)
+      return { id: i.id, label: i.label, state: i.state, proxyDiffers: others.some((a) => (proxyOf(a as never) || '') !== mine) }
+    })
 }

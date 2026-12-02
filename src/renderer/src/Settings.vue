@@ -24,6 +24,6 @@ watch(() => props.tab, (t) => t && TABS.includes(t) && (tab.value = t))
     <SettingsLock v-else-if="tab === 'Lock'" @reset="emit('reset')" />
     <SettingsNotifications v-else-if="tab === 'Notifications'" :accounts="accounts" @unmute="(id) => emit('unmute', id)" />
     <SettingsExtensions v-else-if="tab === 'Extensions'" :accounts="accounts" />
-    <SettingsGeneral v-else :update="update ?? { state: 'checking' }" @check="emit('check')" @apply="emit('apply')" @shortcuts="emit('shortcuts')" />
+    <SettingsGeneral v-else :accounts="accounts" :update="update ?? { state: 'checking' }" @check="emit('check')" @apply="emit('apply')" @shortcuts="emit('shortcuts')" />
   </section>
 </template>

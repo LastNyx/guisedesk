@@ -14,10 +14,11 @@ import { presetFor, CHROME_UA } from './presets'
 import { redirectAllowed, route } from './links'
 import { candidatesFor, homesOf, pickTarget, siblingsFor } from './servicelinks'
 import { acceptPopupRequest, createPopups, openTarget } from './popups'
-import { createRefuse, shouldCheckNav, signInHostAllowed, signInWindow, windowsToClose } from './signin'
+import { createRefuse, pickerOptions, shouldCheckNav, signInHostAllowed, signInTarget, signInWindow, windowsToClose } from './signin'
+import { providerForSignInUrl } from './providers'
 import { blockedLine, isGesture, isSignIn, loadBlocking, popupBlocked, saveBlocking, type BlockingSettings } from './blocking'
 import { createAdblock } from './adblock'
-import { createIdentities, type CookieStore } from './identities'
+import { createIdentities, identityPartition, parseListAccounts, providerOf, type CookieStore } from './identities'
 import { buildInWorker, loadEngineBytes, PRELOAD_PATH } from './adengine'
 import { createBlockState, shieldMenuItems } from './blockstate'
 import { createDispatcher } from './webrequest'
@@ -168,6 +169,26 @@ const popups = createPopups<BrowserWindow>((w) => {
 })
 
 // An external link (D40): set in createWindow, which owns the account list and the window. Default: the browser.
+// Sign-in pop-up of an unlinked account (D67): opened hidden and held until the picker is answered.
+interface HeldSignIn {
+  url: string
+  provider: string
+  hostId: string
+}
+const holdNext = new WeakMap<Electron.WebContents, HeldSignIn>()
+let askSignIn: (w: BrowserWindow, a: Account, held: HeldSignIn) => void = () => {}
+/** window.open of a sign-in url: the locked-down window; hidden while the picker is open when the account has no link yet. */
+function signInOpen(wc: Electron.WebContents, a: Account, url: string) {
+  const provider = providerForSignInUrl(url)
+  if (provider && isUnlocked()) {
+    const t = signInTarget(loadAccounts(dir), a.id, provider)
+    if (t.action === 'picker') {
+      holdNext.set(wc, { url, provider, hostId: t.hostId })
+      return signInWindow(partitionOf(a), true)
+    }
+  }
+  return signInWindow(partitionOf(a))
+}
 let openOut: (url: string) => void = (url) => void shell.openExternal(url)
 // Open in another account (D46): set in createWindow too. siblingsOf lists the other-partition accounts of the service.
 let siblingsOf: (a: Account) => Account[] = () => []
@@ -317,7 +338,7 @@ function openPopup(a: Account, url: string): void {
   hookSignInWindows(wc, a)
   wc.setWindowOpenHandler(({ url: u, disposition }) => {
     if (blockedPopup(wc, a.id, u, disposition)) return { action: 'deny' }
-    if (isSignIn(u)) return signInWindow(partitionOf(a))
+    if (isSignIn(u)) return signInOpen(wc, a, u)
     const r = route(u, a)
     if (r.action === 'in-app') wc.loadURL(r.url)
     else go(u)
@@ -398,6 +419,9 @@ function hookSignInWindows(wc: Electron.WebContents, a: Account): void {
     })
     popups.add(a.id, w)
     w.on('closed', () => popups.forget(w))
+    const held = holdNext.get(wc)
+    holdNext.delete(wc)
+    if (held) askSignIn(w, a, held)
   })
 }
 
@@ -418,7 +442,7 @@ function hookLinks(v: WebContentsView, a: Account): void {
   hookSignInWindows(wc, a)
   wc.setWindowOpenHandler(({ url, disposition }) => {
     if (blockedPopup(wc, a.id, url, disposition)) return { action: 'deny' }
-    if (isSignIn(url)) return signInWindow(partitionOf(a))
+    if (isSignIn(url)) return signInOpen(wc, a, url)
     openFromView(wc, a, url, disposition)
     return { action: 'deny' }
   })
@@ -1349,6 +1373,95 @@ function createWindow(): BrowserWindow {
       return { error: String((err as Error)?.message ?? err) }
     }
   })
+  // Sign-in picker (D67): the held pop-up waits for the renderer's answer (one at a time; a newer one replaces the older).
+  let pendingPick: { id: number; w: BrowserWindow; held: HeldSignIn } | undefined
+  let pickSeq = 0
+  askSignIn = (w, a, held) => {
+    if (pendingPick && !pendingPick.w.isDestroyed()) pendingPick.w.close()
+    const id = ++pickSeq
+    pendingPick = { id, w, held }
+    w.on('closed', () => {
+      if (pendingPick?.id === id) pendingPick = undefined
+    })
+    const accs = loadAccounts(dir)
+    showWindow()
+    win.webContents.send('signin:pick', {
+      id,
+      account: a.label,
+      provider: held.provider,
+      options: pickerOptions(accs, identities.list(), held.hostId, held.provider, (x: Account) => effectiveProxy(x, accs))
+    })
+  }
+  gipc.on('signin:picked', async (e: { sender: { id: number } }, id: unknown, choice: unknown) => {
+    const p = pendingPick
+    if (!fromApp(e) || !p || id !== p.id) return
+    pendingPick = undefined
+    const c = choice as { kind?: unknown; id?: unknown } | null
+    const { w, held } = p
+    if (!c || typeof c !== 'object' || w.isDestroyed()) return void (!w.isDestroyed() && w.close())
+    try {
+      if (c.kind === 'identity' && idOk(c.id)) await identities.linkAccount(held.hostId, held.provider, c.id)
+      else if (c.kind === 'new') await identities.linkAccount(held.hostId, held.provider, (await identities.create(held.provider)).id)
+      else if (c.kind === 'none') await identities.linkAccount(held.hostId, held.provider, 'none')
+      else return void w.close()
+      refreshAccounts()
+    } catch (err) {
+      appendEvent(dir, `sign-in choice failed: ${String((err as Error)?.message ?? err)}`)
+      if (!w.isDestroyed()) w.close()
+      return
+    }
+    if (w.isDestroyed()) return
+    // The pop-up started loading before the choice; load it again so it sees the login that was just copied in.
+    if (c.kind !== 'none') await w.webContents.loadURL(held.url).catch(() => {})
+    if (!w.isDestroyed()) w.show()
+  })
+  // "Sign in again" (D71): the provider's own page on the signed-out identity's store; the login seeds the group again.
+  gipc.on('identities:again', (e: { sender: { id: number } }, id: unknown) => {
+    const i = fromApp(e) && idOk(id) ? identities.list().find((x) => x.id === id) : undefined
+    const home = i ? `https://${providerOf(i.provider)?.signInHosts[0]}/` : ''
+    if (!i || !home.startsWith('https://')) return
+    const w = new BrowserWindow({
+      width: 500,
+      height: 700,
+      autoHideMenuBar: true,
+      backgroundColor: '#ffffff',
+      webPreferences: { partition: identityPartition(i.id), sandbox: true, contextIsolation: true, nodeIntegration: false, devTools }
+    })
+    w.removeMenu()
+    w.webContents.setUserAgent(CHROME_UA)
+    w.webContents.setWindowOpenHandler(({ url }) => {
+      if (/^https?:\/\//i.test(url)) openOut(url)
+      return { action: 'deny' }
+    })
+    popups.add(`idp-${i.id}`, w)
+    w.on('closed', () => popups.forget(w))
+    void w.loadURL(home)
+  })
+  // Auto label (D75): after a login in an identity's group, read the signed-in email (best effort, never fails the flow).
+  const detecting = new Set<string>()
+  const detectLabel = async (id: string) => {
+    if (detecting.has(id)) return
+    detecting.add(id)
+    try {
+      await new Promise((r) => setTimeout(r, 3000))
+      const ses = session.fromPartition(identityPartition(id))
+      const r = await ses.fetch('https://accounts.google.com/ListAccounts?gpsia=1&source=ChromiumBrowser&json=standard', { headers: { 'User-Agent': CHROME_UA } })
+      const email = parseListAccounts(await r.text())
+      if (email) identities.detected(id, email)
+    } catch {
+      // best effort
+    } finally {
+      detecting.delete(id)
+    }
+  }
+  const baseEvent = identityEvent
+  identityEvent = (e) => {
+    if (e.type === 'login') {
+      if (e.identityId) void detectLabel(e.identityId)
+      return
+    }
+    baseEvent(e)
+  }
   // Ad and pop-up blocking (D45): Settings > General. Ads apply to every open session at once; pop-ups to the next window.open.
   gipc.handle('blocking:get', (e: { sender: { id: number } }) => (fromApp(e) ? blocking : undefined))
   gipc.handle('blocking:set', async (e: { sender: { id: number } }, v: { ads?: unknown; popups?: unknown }) => {
@@ -1537,9 +1650,10 @@ function createWindow(): BrowserWindow {
       // Views keep running; they just leave the window. The renderer wipes its own account data on 'locked'.
       dialogOpen = false
       pending = undefined
+      pendingPick = undefined
       popups.closeAll()
       // Sign-in pop-ups and extension pop-ups are not in the registry: close every other window on an account session.
-      const accSessions = new Set<Electron.Session>([...extSessionSet, ...accounts.map((x) => session.fromPartition(partitionOf(x)))])
+      const accSessions = new Set<Electron.Session>([...extSessionSet, ...accounts.map((x) => session.fromPartition(partitionOf(x))), ...identities.list().map((i) => session.fromPartition(identityPartition(i.id)))])
       const others = BrowserWindow.getAllWindows().filter((x) => !x.isDestroyed()).map((x) => ({ id: x.id, session: x.webContents.session, w: x }))
       for (const o of windowsToClose(others, win.id, (s) => accSessions.has(s))) o.w.close()
       if (attached) detach(win, attached)

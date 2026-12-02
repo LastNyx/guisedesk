@@ -27,6 +27,8 @@ interface AccountRow {
   zoom?: number
   idlePolicy?: string
   shareWith?: string
+  /** Linked sign-in identity per provider (D64); 'none' = this account only. */
+  signIn?: { google?: string }
   /** Proxy address in effect for this account (D63), without credentials. A shared login shows its host's proxy. */
   proxy?: string
   /** Proxy sign-in user saved for this account's partition (D63); the password never leaves main. */
@@ -260,6 +262,11 @@ interface Window {
     linkIdentity(accountId: string, provider: string, identityId: string | null): Promise<{ ok: true } | { error: string }>
     removeIdentity(id: string): Promise<{ ok: true } | { error: string }>
     onIdentities(cb: (list: unknown[]) => void): void
+    /** Opens the provider's sign-in page on a signed-out identity's store (D71). */
+    signInAgain(id: string): void
+    /** A held sign-in pop-up asks which identity to use (D67); answer with chooseSignIn. */
+    onSignInPick(cb: (r: { id: number; account: string; provider: string; options: { id: string; label: string; state: 'signed-in' | 'signed-out'; proxyDiffers: boolean }[] }) => void): void
+    chooseSignIn(id: number, choice: { kind: 'identity'; id: string } | { kind: 'new' } | { kind: 'none' } | null): void
     setBlocking(v: { ads?: boolean; popups?: boolean }): Promise<boolean>
     /** Top bar chips (D45): blocked requests per account since the view loaded, and the last dropped pop-up. */
     blockState(): Promise<BlockSnapshot>
