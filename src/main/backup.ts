@@ -122,9 +122,9 @@ export function unpackArchive(buf: Buffer): BackupEntry[] {
 
 function saneParams(p: ScryptParams): boolean {
   return (
-    Number.isInteger(p.N) && p.N >= 1024 && p.N <= 1 << 20 && (p.N & (p.N - 1)) === 0 && p.N * p.r <= 1 << 23 &&
-    Number.isInteger(p.r) && p.r >= 1 && p.r <= 32 &&
-    Number.isInteger(p.p) && p.p >= 1 && p.p <= 16
+    Number.isInteger(p.N) && p.N >= 1024 && p.N <= 1 << 18 && (p.N & (p.N - 1)) === 0 && p.N * p.r <= 1 << 23 &&
+    Number.isInteger(p.r) && p.r >= 1 && p.r <= 8 &&
+    Number.isInteger(p.p) && p.p >= 1 && p.p <= 4
   )
 }
 

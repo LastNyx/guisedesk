@@ -24,7 +24,7 @@ import { createBlockState, shieldMenuItems } from './blockstate'
 import { createDispatcher } from './webrequest'
 import { ElectronChromeExtensions } from 'electron-chrome-extensions'
 import { downloadExtension } from 'electron-chrome-web-store'
-import { actionClick, checkExtensionUpdates, createExtensionFetcher, extensionsDir, listInstalled, loadUpdateTimes, parseExtensionId, parseToggle, readManifest, safeExternalUrl, saveUpdateTimes, toggled, mergeSharerExtensions, toggleHost, wantedForPartition, type ExtensionUpdate } from './extensions'
+import { actionClick, checkExtensionUpdates, createExtensionFetcher, extensionsDir, listInstalled, loadUpdateTimes, parseExtensionId, parseToggle, readManifest, safeExternalUrl, saveUpdateTimes, toggled, mergeSharerExtensions, toggleHost, wantedForPartition, handOverExtensions, loadWhenWanted, type ExtensionUpdate } from './extensions'
 import { appendEvent, LOGIN_COOKIES, lostLogins } from './events'
 import { parseWaPage, readDirSafe, storeHasData, waStorePath, whatsappLoggedIn, WA_PAGE_SCRIPT, type WaPage } from './whatsapp'
 import { writeAtomic } from './atomic'
@@ -49,7 +49,7 @@ import { isHelpShortcut, isSwitcherShortcut, nextZoom, switchTarget, zoomKey, ty
 import { sidebarOrder } from './services'
 import { PARTS, partsOn, type Part } from '../preload/blur'
 import { onPartition, partitionKey, partitionOf } from './sharing'
-import { credentialForAccount, effectiveProxy, parseProxy, proxyLabel, proxyMenu, proxyRules, sameProxy, proxyHostOf } from './proxy'
+import { credentialForAccount, proxyAccountFor, effectiveProxy, parseProxy, proxyLabel, proxyMenu, proxyRules, sameProxy, proxyHostOf } from './proxy'
 import { secondLaunch } from './singleinstance'
 import { clampSide, clampSplit, isSidebarShortcut, panelBounds as layoutBounds, splitBounds } from './layout'
 import { applyPendingRestore } from './backup'
@@ -595,7 +595,7 @@ async function applyExtensions(a: Account, wc: Electron.WebContents, win?: Elect
       if (!loads) extLoading.set(ses, (loads = new Map()))
       let p = loads.get(id)
       if (!p) {
-        p = fetchExtension(id).then((path) => (sx.getExtension(id) ? undefined : sx.loadExtension(path, { allowFileAccess: false }))).finally(() => loads!.delete(id))
+        p = fetchExtension(id).then((path) => loadWhenWanted(path, { has: () => !!sx.getExtension(id), removing: () => fetchExtension.removing.has(id), installed: () => installedIds().includes(id), load: (p) => sx.loadExtension(p, { allowFileAccess: false }) })).finally(() => loads!.delete(id))
         loads.set(id, p)
       }
       await p
@@ -746,8 +746,10 @@ async function configureProxy(ses: Electron.Session, raw: string | undefined): P
 app.on('login', (event, wc, _details, authInfo, callback) => {
   if (!authInfo?.isProxy || !isUnlocked()) return
   // The requesting view's account decides whose credentials apply; a challenge from an unknown view gets none.
-  const who = wc ? owner.get(wc.id) : undefined
-  const cred = who ? credentialForAccount(loadAccounts(dir), loadProxyAuth(dir), who.id, authInfo.host, authInfo.port) : undefined
+  const who = wc
+    ? proxyAccountFor(wc.id, wc.session, owner, [...views].filter(([, v]) => !v.webContents.isDestroyed()).map(([id, v]) => ({ id, session: v.webContents.session })))
+    : undefined
+  const cred = who ? credentialForAccount(loadAccounts(dir), loadProxyAuth(dir), who, authInfo.host, authInfo.port) : undefined
   if (!cred) return
   event.preventDefault()
   callback(cred.username, cred.password)
@@ -1786,6 +1788,7 @@ function createWindow(): BrowserWindow {
     if (!accounts.some((a) => a.id === id)) return snapshot()
     if (id === splitB) endSplit()
     popups.closeFor(id)
+    const handOver = handOverExtensions(loadAccounts(dir), id)
     const removedKey = accounts.find((a) => a.id === id) ? partitionKey(accounts.find((a) => a.id === id)!) : undefined
     try {
       appendEvent(dir, `remove account ${id} (from the app)`)
@@ -1808,6 +1811,8 @@ function createWindow(): BrowserWindow {
     } catch (err) {
       console.error('remove account failed:', err)
     }
+    // The partition survives (D36): its first remaining member becomes the host and takes the extension list.
+    if (handOver && !loadAccounts(dir).some((x) => x.id === id) && loadAccounts(dir).some((x) => x.id === handOver.id)) setExtensions(dir, handOver.id, handOver.extensions)
     accounts = orderedAccounts(loadAccounts(dir))
     if (removedKey && !accounts.some((a) => partitionKey(a) === removedKey)) saveProxyAuth(dir, removedKey, undefined)
     // The partition's extension set is the host's alone: re-apply it for the accounts that stay on it.

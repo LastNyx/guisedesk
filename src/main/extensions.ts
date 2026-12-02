@@ -153,8 +153,45 @@ export function wantedForPartition(
   accounts: { id: string; shareWith?: string; extensions?: string[] }[],
   installed: string[]
 ): string[] {
-  const host = accounts.find((x) => x.id === (a.shareWith ?? a.id))
-  return host && !host.shareWith ? enabledFor(host, installed) : []
+  const host = partitionHost(a, accounts)
+  return host ? enabledFor(host, installed) : []
+}
+
+/**
+ * The account that owns a partition's extension list: the account named by the partition key when it is there and
+ * not itself a sharer; when that host was removed (D36 keeps the partition), the first remaining member on it.
+ */
+export function partitionHost<T extends { id: string; shareWith?: string }>(a: { id: string; shareWith?: string }, accounts: T[]): T | undefined {
+  const key = a.shareWith ?? a.id
+  const named = accounts.find((x) => x.id === key)
+  if (named) return named.shareWith ? undefined : named
+  return accounts.find((x) => (x.shareWith ?? x.id) === key)
+}
+
+/**
+ * Removing a host that has sharers: its extension list moves to the first remaining member, who becomes the host of
+ * the kept partition. Null when nothing needs moving.
+ */
+export function handOverExtensions(
+  accounts: { id: string; shareWith?: string; extensions?: string[] }[],
+  removedId: string
+): { id: string; extensions: string[] } | null {
+  const gone = accounts.find((x) => x.id === removedId)
+  if (!gone || gone.shareWith || !gone.extensions?.length) return null
+  const next = accounts.find((x) => x.id !== removedId && x.shareWith === removedId)
+  if (!next) return null
+  const merged = [...gone.extensions]
+  for (const id of next.extensions ?? []) if (!merged.includes(id)) merged.push(id)
+  return { id: next.id, extensions: merged }
+}
+
+/** The last check before loadExtension: skips it when the extension was removed or loaded meanwhile. */
+export async function loadWhenWanted<T>(
+  path: string,
+  d: { has(): boolean; removing(): boolean; installed(): boolean; load(path: string): Promise<T> }
+): Promise<T | undefined> {
+  if (d.has() || d.removing() || !d.installed()) return undefined
+  return d.load(path)
 }
 
 /**
@@ -185,7 +222,7 @@ export function mergeSharerExtensions<T extends { id: string; shareWith?: string
 /** The account a toggle may change: only a host (not a sharer) owns the setting; null otherwise or when unknown. */
 export function toggleHost<T extends { id: string; shareWith?: string }>(accounts: T[], id: string): T | null {
   const a = accounts.find((x) => x.id === id)
-  return a && !a.shareWith ? a : null
+  return a && partitionHost(a, accounts) === a ? a : null
 }
 
 /** Validates the accounts:extension call: app sender, string account id, 32-letter extension id, boolean on. */

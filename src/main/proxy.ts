@@ -115,6 +115,22 @@ export function credentialForAccount(
   return auth[partitionKey(owner)]
 }
 
+/**
+ * The account a proxy login challenge belongs to: the owner map's account for the requesting webContents, else
+ * (pop-ups, sign-in windows) the first account whose view uses the same session. Unknown session: none.
+ */
+export function proxyAccountFor(
+  wcId: number | undefined,
+  session: unknown,
+  owner: Map<number, { id: string }>,
+  views: { id: string; session: unknown }[]
+): string | undefined {
+  const direct = wcId === undefined ? undefined : owner.get(wcId)
+  if (direct) return direct.id
+  if (session === undefined || session === null) return undefined
+  return views.find((v) => v.session === session)?.id
+}
+
 export interface ProxyMenuItem {
   label: string
   action: 'none' | 'test' | 'change'

@@ -171,42 +171,53 @@ const proxyAuthFile = (dir: string) => join(dir, 'proxy-auth.json')
  * when one is available (entry has enc: true); otherwise it is stored plain and a warning is logged (never the value).
  */
 export function loadProxyAuth(dir: string): Record<string, ProxyCredential> {
+  return readProxyAuth(dir).creds
+}
+
+/** Entries that could not be decrypted are returned in `kept` (verbatim) so a rewrite never drops them. */
+function readProxyAuth(dir: string): { creds: Record<string, ProxyCredential>; kept: Record<string, unknown> } {
+  const creds: Record<string, ProxyCredential> = {}
+  const kept: Record<string, unknown> = {}
   try {
     const v = JSON.parse(readFileSync(proxyAuthFile(dir), 'utf8'))
-    if (!v || typeof v !== 'object' || Array.isArray(v)) return {}
-    const out: Record<string, ProxyCredential> = {}
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return { creds, kept }
     for (const [key, x] of Object.entries(v as Record<string, unknown>)) {
       const c = x as { username?: unknown; password?: unknown; enc?: unknown } | null
       if (!c || typeof c.username !== 'string' || typeof c.password !== 'string') continue
       try {
-        const password = c.enc === true ? (proxyCodec ? proxyCodec.decrypt(Buffer.from(c.password, 'base64')) : undefined) : c.password
-        if (password !== undefined) out[key] = { username: c.username, password }
+        if (c.enc !== true) creds[key] = { username: c.username, password: c.password }
+        else if (!proxyCodec) kept[key] = x
+        else creds[key] = { username: c.username, password: proxyCodec.decrypt(Buffer.from(c.password, 'base64')) }
       } catch {
-        /* undecryptable (other machine or keyring): treated as not saved */
+        // Other machine or keyring: not usable now, but kept as is (a later restore of the key may read it).
+        kept[key] = x
+        console.warn(`[guisedesk] proxy sign-in for "${key}" cannot be decrypted; keeping it unchanged`)
       }
     }
-    return out
   } catch {
-    return {}
+    /* missing or unreadable file */
   }
+  return { creds, kept }
 }
 
-function writeProxyAuth(dir: string, all: Record<string, ProxyCredential>): void {
-  const out: Record<string, { username: string; password: string; enc?: true }> = {}
+function writeProxyAuth(dir: string, all: Record<string, ProxyCredential>, kept: Record<string, unknown> = {}): void {
+  const out: Record<string, unknown> = {}
   const encrypt = !!proxyCodec && proxyCodec.available()
   for (const [key, c] of Object.entries(all)) {
     out[key] = encrypt ? { username: c.username, password: proxyCodec!.encrypt(c.password).toString('base64'), enc: true } : { ...c }
   }
-  if (!encrypt && Object.keys(out).length) console.warn('[guisedesk] secure storage is unavailable: proxy passwords are saved unencrypted (file mode 0600)')
+  for (const [key, x] of Object.entries(kept)) if (!(key in out)) out[key] = x
+  if (!encrypt && Object.keys(all).length) console.warn('[guisedesk] secure storage is unavailable: proxy passwords are saved unencrypted (file mode 0600)')
   writeAtomic(proxyAuthFile(dir), JSON.stringify(out, null, 2), undefined, 0o600)
 }
 
 /** Saves or removes the proxy sign-in for one partition (D63). */
 export function saveProxyAuth(dir: string, key: string, auth: ProxyCredential | undefined): void {
-  const all = loadProxyAuth(dir)
+  const { creds: all, kept } = readProxyAuth(dir)
   if (auth) all[key] = auth
   else delete all[key]
-  writeProxyAuth(dir, all)
+  delete kept[key]
+  writeProxyAuth(dir, all, kept)
 }
 
 /** Moves a proxyAuth entry that older versions kept in settings.json into proxy-auth.json. Safe to run on every start. */
@@ -219,14 +230,14 @@ export function migrateProxyAuth(dir: string): void {
   }
   if (!settings || typeof settings !== 'object' || !('proxyAuth' in settings)) return
   const old = settings.proxyAuth as Record<string, unknown> | null
-  const all = loadProxyAuth(dir)
+  const { creds: all, kept } = readProxyAuth(dir)
   if (old && typeof old === 'object' && !Array.isArray(old)) {
     for (const [key, x] of Object.entries(old)) {
       const c = x as { username?: unknown; password?: unknown } | null
-      if (c && typeof c.username === 'string' && typeof c.password === 'string' && !(key in all)) all[key] = { username: c.username, password: c.password }
+      if (c && typeof c.username === 'string' && typeof c.password === 'string' && !(key in all) && !(key in kept)) all[key] = { username: c.username, password: c.password }
     }
   }
-  writeProxyAuth(dir, all)
+  writeProxyAuth(dir, all, kept)
   delete settings.proxyAuth
   writeAtomic(join(dir, 'settings.json'), JSON.stringify(settings, null, 2), undefined, 0o600)
 }
