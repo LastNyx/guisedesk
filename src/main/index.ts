@@ -14,6 +14,7 @@ import { presetFor, CHROME_UA } from './presets'
 import { redirectAllowed, route } from './links'
 import { candidatesFor, homesOf, pickTarget, siblingsFor } from './servicelinks'
 import { acceptPopupRequest, createPopups, openTarget } from './popups'
+import { signInHostAllowed, signInWindow, windowsToClose } from './signin'
 import { blockedLine, isGesture, isSignIn, loadBlocking, popupBlocked, saveBlocking, type BlockingSettings } from './blocking'
 import { createAdblock } from './adblock'
 import { createGoogleShare, loadGoogleShare, saveGoogleShare, type CookieStore } from './googleshare'
@@ -306,7 +307,7 @@ function openPopup(a: Account, url: string): void {
   hookSignInWindows(wc, a)
   wc.setWindowOpenHandler(({ url: u, disposition }) => {
     if (blockedPopup(wc, a.id, u, disposition)) return { action: 'deny' }
-    if (isSignIn(u)) return SIGN_IN_WINDOW
+    if (isSignIn(u)) return signInWindow(partitionOf(a))
     const r = route(u, a)
     if (r.action === 'in-app') wc.loadURL(r.url)
     else go(u)
@@ -355,7 +356,6 @@ function openPopup(a: Account, url: string): void {
  * Sign-in pop-up (Google, Apple, Microsoft, Facebook "Continue with ..."): a real child window, so the page keeps
  * window.opener and gets the login result back. In the browser the result never reaches the service view.
  */
-const SIGN_IN_WINDOW = { action: 'allow' as const, overrideBrowserWindowOptions: { width: 500, height: 680, autoHideMenuBar: true, backgroundColor: '#ffffff' } }
 function hookSignInWindows(wc: Electron.WebContents, a: Account): void {
   wc.on('did-create-window', (w) => {
     w.removeMenu()
@@ -363,8 +363,23 @@ function hookSignInWindows(wc: Electron.WebContents, a: Account): void {
     cw.setUserAgent(presetFor(a.serviceId)?.userAgent ?? CHROME_UA)
     // Links the sign-in page opens itself (help, privacy) go to the browser.
     cw.setWindowOpenHandler(({ url }) => {
-      if (/^https?:\/\//i.test(url)) void shell.openExternal(url)
+      if (/^https?:\/\//i.test(url)) openOut(url)
       return { action: 'deny' }
+    })
+    // Only sign-in providers and the opener's own service; anything else goes to the browser and the pop-up closes.
+    const refuse = (url: string): void => {
+      if (/^https?:\/\//i.test(url)) openOut(url)
+      if (!w.isDestroyed()) w.close()
+    }
+    const guard = (e: { url: string; preventDefault: () => void }): void => {
+      if (signInHostAllowed(e.url, a)) return
+      e.preventDefault()
+      refuse(e.url)
+    }
+    cw.on('will-navigate', guard)
+    cw.on('will-redirect', guard)
+    cw.on('did-start-navigation', (d) => {
+      if (d.isMainFrame && !signInHostAllowed(d.url, a)) refuse(d.url)
     })
     cw.on('before-input-event', (e, input) => {
       if (input.type === 'keyDown' && input.key === 'Escape') {
@@ -394,7 +409,7 @@ function hookLinks(v: WebContentsView, a: Account): void {
   hookSignInWindows(wc, a)
   wc.setWindowOpenHandler(({ url, disposition }) => {
     if (blockedPopup(wc, a.id, url, disposition)) return { action: 'deny' }
-    if (isSignIn(url)) return SIGN_IN_WINDOW
+    if (isSignIn(url)) return signInWindow(partitionOf(a))
     openFromView(wc, a, url, disposition)
     return { action: 'deny' }
   })
@@ -1464,6 +1479,10 @@ function createWindow(): BrowserWindow {
       dialogOpen = false
       pending = undefined
       popups.closeAll()
+      // Sign-in pop-ups and extension pop-ups are not in the registry: close every other window on an account session.
+      const accSessions = new Set<Electron.Session>([...extSessionSet, ...accounts.map((x) => session.fromPartition(partitionOf(x)))])
+      const others = BrowserWindow.getAllWindows().filter((x) => !x.isDestroyed()).map((x) => ({ id: x.id, session: x.webContents.session, w: x }))
+      for (const o of windowsToClose(others, win.id, (s) => accSessions.has(s))) o.w.close()
       if (attached) detach(win, attached)
       if (second) detach(win, second)
       win.webContents.focus()

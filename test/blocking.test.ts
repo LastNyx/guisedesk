@@ -36,9 +36,12 @@ describe('pop-up rule', () => {
     expect(popupBlocked({ on: true, now: 100_000, lastGesture: undefined, disposition: 'background-tab' })).toBe(false)
     expect(popupBlocked({ on: true, now: 100_000, lastGesture: undefined, disposition: 'new-window' })).toBe(true)
   })
-  it('sign-in pages are allowed with no gesture', () => {
-    for (const url of ['https://accounts.google.com/o/oauth2/auth', 'https://appleid.apple.com/auth', 'https://login.microsoftonline.com/common', 'https://www.facebook.com/dialog/oauth', 'https://facebook.com/dialog'])
-      expect(popupBlocked({ on: true, now: 100_000, lastGesture: undefined, url }), url).toBe(false)
+  it('sign-in pages still need a recent gesture', () => {
+    for (const url of ['https://accounts.google.com/o/oauth2/auth', 'https://appleid.apple.com/auth', 'https://login.microsoftonline.com/common', 'https://www.facebook.com/dialog/oauth', 'https://facebook.com/dialog']) {
+      expect(popupBlocked({ on: true, now: 100_000, lastGesture: undefined, url }), url).toBe(true)
+      expect(popupBlocked({ on: true, now: 100_000, lastGesture: 99_000, url }), url).toBe(false)
+      expect(popupBlocked({ on: true, now: 100_000, lastGesture: undefined, url, disposition: 'background-tab' }), url).toBe(false)
+    }
     for (const url of ['https://www.facebook.com/ads', 'http://accounts.google.com/', 'https://accounts.google.com.evil.io/', 'https://evil.io/accounts.google.com', 'nope'])
       expect(isSignIn(url), url).toBe(false)
   })

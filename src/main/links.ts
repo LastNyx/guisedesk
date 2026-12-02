@@ -17,7 +17,7 @@ function hostsOf(account: Account): string[] {
   return presetFor(account.serviceId)?.hosts ?? account.custom?.hosts ?? []
 }
 
-function sameService(host: string, account: Account): boolean {
+export function sameService(host: string, account: Account): boolean {
   return hostsOf(account).some((h) => host === h || host.endsWith('.' + h))
 }
 

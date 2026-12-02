@@ -16,7 +16,7 @@ export const GESTURE_MS = 5000
 /** Filter lists are re-downloaded when the cached engine is older than this (ms). */
 export const ENGINE_MAX_AGE = 7 * 24 * 3600_000
 
-/** Sign-in pop-ups are never dropped: host (any subdomain too) and an optional path prefix. */
+/** Sign-in pop-ups (own window, hardened): host (any subdomain too) and an optional path prefix. */
 export const SIGN_IN: { host: string; path?: string }[] = [
   { host: 'accounts.google.com' },
   { host: 'appleid.apple.com' },
@@ -64,13 +64,12 @@ export function isSignIn(url: string): boolean {
 
 /**
  * The pop-up rule (D45, D37 amendment). Allowed: blocking off; a middle-click or Ctrl+click on a link (Chromium gives
- * background-tab only for those, never for a script's window.open); a sign-in page; a click, tap or key press at most
+ * background-tab only for those, never for a script's window.open); a click, tap or key press at most
  * GESTURE_MS before. Anything else is dropped.
  */
 export function popupBlocked(s: { on: boolean; now: number; lastGesture: number | undefined; disposition?: string; url?: string }): boolean {
   if (!s.on) return false
   if (s.disposition === 'background-tab') return false
-  if (s.url && isSignIn(s.url)) return false
   return s.lastGesture === undefined || s.now - s.lastGesture > GESTURE_MS
 }
 
