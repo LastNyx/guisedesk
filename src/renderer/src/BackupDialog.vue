@@ -140,7 +140,7 @@ async function restore() {
           <div class="mrow"><span>Accounts</span><b>{{ manifest.accounts }}</b></div>
           <div class="mrow"><span>Extensions</span><b>{{ manifest.extensions.length ? manifest.extensions.length : 'None' }}</b></div>
           <div class="mrow"><span>Saved logins</span><b>{{ manifest.includeLogins ? 'Yes' : 'No' }}</b></div>
-          <div class="warn">This replaces all current accounts, settings and saved logins. GuiseDesk will close and restore on the next start.</div>
+          <div class="warn">This replaces all current accounts, settings and saved logins. GuiseDesk will close and restore on the next start.<template v-if="!manifest.includeLogins"> Accounts will need to sign in again.</template></div>
         </div>
         <div v-if="saved" class="hint done">{{ saved }}</div>
         <div class="btns">

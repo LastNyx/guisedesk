@@ -95,25 +95,24 @@ export function effectiveProxy(a: ProxyHolder, accounts: ProxyHolder[]): string 
 }
 
 /**
- * The saved sign-in for a proxy that just asked for one. Chromium reports only the proxy host and port in the
- * login event, so the account list decides which partition's credentials belong to this challenge.
+ * The saved sign-in for a proxy that just asked for one. Chromium reports only the proxy host and port, so the
+ * requesting webContents' account decides whose credentials apply (its session's proxy owner, D36); a challenge
+ * from a proxy the account does not use gets nothing.
  */
-export function findProxyCredential(
+export function credentialForAccount(
   accounts: ProxyHolder[],
   auth: Record<string, ProxyCredential>,
+  accountId: string,
   host: string,
   port: number
 ): ProxyCredential | undefined {
-  const want = `${host.toLowerCase()}:${port}`
-  for (const a of accounts) {
-    const owner = proxyHostOf(a, accounts)
-    if (!owner?.proxy) continue
-    const p = parseProxy(owner.proxy)
-    if (!p.ok || proxyEndpoint(p.value) !== want) continue
-    const cred = auth[partitionKey(owner)]
-    if (cred) return cred
-  }
-  return undefined
+  const account = accounts.find((x) => x.id === accountId)
+  if (!account) return undefined
+  const owner = proxyHostOf(account, accounts)
+  if (!owner?.proxy) return undefined
+  const p = parseProxy(owner.proxy)
+  if (!p.ok || proxyEndpoint(p.value) !== `${host.toLowerCase()}:${port}`) return undefined
+  return auth[partitionKey(owner)]
 }
 
 export interface ProxyMenuItem {

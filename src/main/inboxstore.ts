@@ -13,5 +13,5 @@ export function loadInbox(dir: string): InboxItem[] {
 }
 
 export function saveInbox(dir: string, items: InboxItem[]): void {
-  writeAtomic(join(dir, 'inbox.json'), JSON.stringify({ v: 1, items: normalizeInbox(items) }, null, 2))
+  writeAtomic(join(dir, 'inbox.json'), JSON.stringify({ v: 1, items: normalizeInbox(items) }, null, 2), undefined, 0o600)
 }

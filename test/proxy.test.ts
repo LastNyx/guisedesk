@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
 import { flushPromises, mount } from '@vue/test-utils'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { loadAccounts, loadProxyAuth, saveProxyAuth, setAccountProxy } from '../src/main/accounts'
-import { effectiveProxy, findProxyCredential, parseProxy, proxyLabel, proxyMenu, proxyRules, sameProxy } from '../src/main/proxy'
+import { credentialForAccount, effectiveProxy, parseProxy, proxyLabel, proxyMenu, proxyRules, sameProxy } from '../src/main/proxy'
 import AccountSheet from '../src/renderer/src/AccountSheet.vue'
 import TopBar from '../src/renderer/src/TopBar.vue'
 
@@ -70,25 +70,26 @@ describe('proxy follow and sign-in matching (D63)', () => {
     expect(effectiveProxy({ id: 'z', shareWith: 'gone' }, accounts)).toBeUndefined()
   })
 
-  it('matches a Chromium proxy challenge to the partition that saved the sign-in', () => {
+  it('matches a Chromium proxy challenge to the requesting account\'s partition', () => {
     const auth = { ig1: { username: 'ann', password: 'secret' } }
-    expect(findProxyCredential(accounts as never, auth, 'PROXY.local', 8080)).toEqual({ username: 'ann', password: 'secret' })
-    expect(findProxyCredential(accounts as never, auth, 'other', 1080)).toBeUndefined()
-    expect(findProxyCredential(accounts as never, {}, 'proxy.local', 8080)).toBeUndefined()
+    expect(credentialForAccount(accounts as never, auth, 'th1', 'PROXY.local', 8080)).toEqual({ username: 'ann', password: 'secret' })
+    expect(credentialForAccount(accounts as never, auth, 'ig1', 'other', 1080)).toBeUndefined()
+    expect(credentialForAccount(accounts as never, {}, 'ig1', 'proxy.local', 8080)).toBeUndefined()
   })
 })
 
 describe('proxy storage (D63)', () => {
-  it('saves the address on the account and the sign-in in settings.json', () => {
+  it('saves the address on the account and the sign-in in proxy-auth.json', () => {
     const dir = tmp()
     writeFileSync(join(dir, 'accounts.json'), JSON.stringify([wa, ig]))
     setAccountProxy(dir, 'wa1', 'socks5://127.0.0.1:1080')
     expect(loadAccounts(dir).find((a) => a.id === 'wa1')?.proxy).toBe('socks5://127.0.0.1:1080')
     saveProxyAuth(dir, 'wa1', { username: 'ann', password: 'secret' })
     expect(loadProxyAuth(dir)).toEqual({ wa1: { username: 'ann', password: 'secret' } })
-    // The password is in settings.json only, never in accounts.json.
+    // The password is in proxy-auth.json only, never in accounts.json or settings.json.
     expect(readFileSync(join(dir, 'accounts.json'), 'utf8')).not.toContain('secret')
-    expect(JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')).proxyAuth.wa1.password).toBe('secret')
+    expect(existsSync(join(dir, 'settings.json')) ? readFileSync(join(dir, 'settings.json'), 'utf8') : '').not.toContain('secret')
+    expect(JSON.parse(readFileSync(join(dir, 'proxy-auth.json'), 'utf8')).wa1.password).toBe('secret')
   })
 
   it('clears the address and the sign-in, and ignores a broken entry', () => {
@@ -100,8 +101,7 @@ describe('proxy storage (D63)', () => {
     saveProxyAuth(dir, 'wa1', undefined)
     expect('proxy' in loadAccounts(dir)[0]).toBe(false)
     expect(loadProxyAuth(dir)).toEqual({})
-    expect('proxyAuth' in JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8'))).toBe(false)
-    writeFileSync(join(dir, 'settings.json'), JSON.stringify({ proxyAuth: { wa1: { username: 5 } } }))
+    writeFileSync(join(dir, 'proxy-auth.json'), JSON.stringify({ wa1: { username: 5 } }))
     expect(loadProxyAuth(dir)).toEqual({})
   })
 })

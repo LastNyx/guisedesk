@@ -90,7 +90,7 @@ export function saveSelected(dir: string, id: string): void {
   } catch {
     /* first write */
   }
-  writeAtomic(join(dir, 'settings.json'), JSON.stringify({ ...settings, selectedAccount: id }, null, 2))
+  writeAtomic(join(dir, 'settings.json'), JSON.stringify({ ...settings, selectedAccount: id }, null, 2), undefined, 0o600)
 }
 
 /** Sets one account's muted flag (D19) and returns the saved list. */
@@ -153,15 +153,37 @@ export function setAccountProxy(dir: string, id: string, proxy: string | undefin
   return accounts
 }
 
-/** Proxy sign-in per partition (D63) in settings.json key proxyAuth; passwords never go to accounts.json or logs. */
+/** How proxy passwords are protected at rest. Main installs Electron's safeStorage; tests inject a fake or none. */
+export interface ProxyAuthCodec {
+  available(): boolean
+  encrypt(text: string): Buffer
+  decrypt(data: Buffer): string
+}
+let proxyCodec: ProxyAuthCodec | undefined
+export function setProxyAuthCodec(c: ProxyAuthCodec | undefined): void {
+  proxyCodec = c
+}
+
+const proxyAuthFile = (dir: string) => join(dir, 'proxy-auth.json')
+
+/**
+ * Proxy sign-in per partition (D63) in <data>/proxy-auth.json, mode 0600. The password is encrypted with the codec
+ * when one is available (entry has enc: true); otherwise it is stored plain and a warning is logged (never the value).
+ */
 export function loadProxyAuth(dir: string): Record<string, ProxyCredential> {
   try {
-    const v = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')).proxyAuth
+    const v = JSON.parse(readFileSync(proxyAuthFile(dir), 'utf8'))
     if (!v || typeof v !== 'object' || Array.isArray(v)) return {}
     const out: Record<string, ProxyCredential> = {}
     for (const [key, x] of Object.entries(v as Record<string, unknown>)) {
-      const c = x as { username?: unknown; password?: unknown } | null
-      if (c && typeof c.username === 'string' && typeof c.password === 'string') out[key] = { username: c.username, password: c.password }
+      const c = x as { username?: unknown; password?: unknown; enc?: unknown } | null
+      if (!c || typeof c.username !== 'string' || typeof c.password !== 'string') continue
+      try {
+        const password = c.enc === true ? (proxyCodec ? proxyCodec.decrypt(Buffer.from(c.password, 'base64')) : undefined) : c.password
+        if (password !== undefined) out[key] = { username: c.username, password }
+      } catch {
+        /* undecryptable (other machine or keyring): treated as not saved */
+      }
     }
     return out
   } catch {
@@ -169,12 +191,44 @@ export function loadProxyAuth(dir: string): Record<string, ProxyCredential> {
   }
 }
 
+function writeProxyAuth(dir: string, all: Record<string, ProxyCredential>): void {
+  const out: Record<string, { username: string; password: string; enc?: true }> = {}
+  const encrypt = !!proxyCodec && proxyCodec.available()
+  for (const [key, c] of Object.entries(all)) {
+    out[key] = encrypt ? { username: c.username, password: proxyCodec!.encrypt(c.password).toString('base64'), enc: true } : { ...c }
+  }
+  if (!encrypt && Object.keys(out).length) console.warn('[guisedesk] secure storage is unavailable: proxy passwords are saved unencrypted (file mode 0600)')
+  writeAtomic(proxyAuthFile(dir), JSON.stringify(out, null, 2), undefined, 0o600)
+}
+
 /** Saves or removes the proxy sign-in for one partition (D63). */
 export function saveProxyAuth(dir: string, key: string, auth: ProxyCredential | undefined): void {
   const all = loadProxyAuth(dir)
   if (auth) all[key] = auth
   else delete all[key]
-  updateSettings(dir, { proxyAuth: Object.keys(all).length ? all : undefined })
+  writeProxyAuth(dir, all)
+}
+
+/** Moves a proxyAuth entry that older versions kept in settings.json into proxy-auth.json. Safe to run on every start. */
+export function migrateProxyAuth(dir: string): void {
+  let settings: Record<string, unknown>
+  try {
+    settings = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8'))
+  } catch {
+    return
+  }
+  if (!settings || typeof settings !== 'object' || !('proxyAuth' in settings)) return
+  const old = settings.proxyAuth as Record<string, unknown> | null
+  const all = loadProxyAuth(dir)
+  if (old && typeof old === 'object' && !Array.isArray(old)) {
+    for (const [key, x] of Object.entries(old)) {
+      const c = x as { username?: unknown; password?: unknown } | null
+      if (c && typeof c.username === 'string' && typeof c.password === 'string' && !(key in all)) all[key] = { username: c.username, password: c.password }
+    }
+  }
+  writeProxyAuth(dir, all)
+  delete settings.proxyAuth
+  writeAtomic(join(dir, 'settings.json'), JSON.stringify(settings, null, 2), undefined, 0o600)
 }
 
 /** Global Do Not Disturb (D19) lives in settings.json (key dnd); off when missing. */
@@ -193,7 +247,7 @@ export function saveDnd(dir: string, dnd: boolean): void {
   } catch {
     /* first write */
   }
-  writeAtomic(join(dir, 'settings.json'), JSON.stringify({ ...settings, dnd }, null, 2))
+  writeAtomic(join(dir, 'settings.json'), JSON.stringify({ ...settings, dnd }, null, 2), undefined, 0o600)
 }
 
 /** Quiet outside work hours (D58) lives in settings.json key quietWorkHours; off when missing. */
@@ -239,7 +293,7 @@ export function saveSidebarCollapsed(dir: string, sidebarCollapsed: boolean): vo
   } catch {
     /* first write */
   }
-  writeAtomic(join(dir, 'settings.json'), JSON.stringify({ ...settings, sidebarCollapsed }, null, 2))
+  writeAtomic(join(dir, 'settings.json'), JSON.stringify({ ...settings, sidebarCollapsed }, null, 2), undefined, 0o600)
 }
 
 /** Split view (D62) in settings.json key split: the two account ids and the divider ratio. */
@@ -299,7 +353,7 @@ function updateSettings(dir: string, patch: Record<string, unknown>): void {
   } catch {
     /* first write */
   }
-  writeAtomic(join(dir, 'settings.json'), JSON.stringify({ ...settings, ...patch }, null, 2))
+  writeAtomic(join(dir, 'settings.json'), JSON.stringify({ ...settings, ...patch }, null, 2), undefined, 0o600)
 }
 
 /** Services switched off in Settings (D6), in settings.json key disabledServices. Accounts and sessions stay. */

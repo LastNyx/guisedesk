@@ -3,9 +3,9 @@ import { randomUUID } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, nativeImage, powerMonitor, session, shell, WebContentsView } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, nativeImage, powerMonitor, safeStorage, session, shell, WebContentsView } from 'electron'
 import { appRoot, dataDir, devUnlocked } from './paths'
-import { addAccount, IDLE_POLICIES, loadAccounts, loadDisabled, loadDnd, loadIdleMinutes, loadProxyAuth, loadQuietWorkHours, loadSchedule, loadSplit, saveProxyAuth, saveSchedule, saveSplit, saveQuietWorkHours, loadSelected, loadSidebarCollapsed, saveSidebarCollapsed, loadSidebarLayout, saveSidebarLayout, orderedAccounts, saveDnd, saveSelected, setAccountProxy, setIdlePolicy, reorderAccounts, setMuted, setBlurMedia, setBlurPart, setKeepDeleted, setExtensions, setServiceEnabled, setSignIn, setZoom, type Account, type SplitState } from './accounts'
+import { addAccount, IDLE_POLICIES, loadAccounts, loadDisabled, loadDnd, loadIdleMinutes, loadProxyAuth, loadQuietWorkHours, migrateProxyAuth, setProxyAuthCodec, loadSchedule, loadSplit, saveProxyAuth, saveSchedule, saveSplit, saveQuietWorkHours, loadSelected, loadSidebarCollapsed, saveSidebarCollapsed, loadSidebarLayout, saveSidebarLayout, orderedAccounts, saveDnd, saveSelected, setAccountProxy, setIdlePolicy, reorderAccounts, setMuted, setBlurMedia, setBlurPart, setKeepDeleted, setExtensions, setServiceEnabled, setSignIn, setZoom, type Account, type SplitState } from './accounts'
 import { logOut, removeAccount } from './accountops'
 import { overlay } from './composite'
 import { cacheFavicon, readIcon, type Fetcher } from './favicon'
@@ -48,7 +48,7 @@ import { isHelpShortcut, isSwitcherShortcut, nextZoom, switchTarget, zoomKey, ty
 import { sidebarOrder } from './services'
 import { PARTS, partsOn, type Part } from '../preload/blur'
 import { onPartition, partitionKey, partitionOf } from './sharing'
-import { effectiveProxy, findProxyCredential, parseProxy, proxyLabel, proxyMenu, proxyRules, sameProxy, proxyHostOf } from './proxy'
+import { credentialForAccount, effectiveProxy, parseProxy, proxyLabel, proxyMenu, proxyRules, sameProxy, proxyHostOf } from './proxy'
 import { secondLaunch } from './singleinstance'
 import { clampSide, clampSplit, isSidebarShortcut, panelBounds as layoutBounds, splitBounds } from './layout'
 import { applyPendingRestore } from './backup'
@@ -740,9 +740,11 @@ async function configureProxy(ses: Electron.Session, raw: string | undefined): P
 
 // Proxy sign-in (D63): setProxy carries no credentials. Chromium reports the proxy host and port through the login
 // event; main answers with the sign-in saved for that endpoint. The password is only ever read and handed over, never logged.
-app.on('login', (event, _wc, _details, authInfo, callback) => {
+app.on('login', (event, wc, _details, authInfo, callback) => {
   if (!authInfo?.isProxy || !isUnlocked()) return
-  const cred = findProxyCredential(loadAccounts(dir), loadProxyAuth(dir), authInfo.host, authInfo.port)
+  // The requesting view's account decides whose credentials apply; a challenge from an unknown view gets none.
+  const who = wc ? owner.get(wc.id) : undefined
+  const cred = who ? credentialForAccount(loadAccounts(dir), loadProxyAuth(dir), who.id, authInfo.host, authInfo.port) : undefined
   if (!cred) return
   event.preventDefault()
   callback(cred.username, cred.password)
@@ -1854,7 +1856,8 @@ function createWindow(): BrowserWindow {
       return { error: String((err as Error)?.message ?? err) }
     }
   }
-  gipc.handle('accounts:proxy', async (_e: unknown, id: unknown, raw: unknown) => {
+  gipc.handle('accounts:proxy', async (e: { sender: { id: number } }, id: unknown, raw: unknown) => {
+    if (!fromApp(e)) return { error: 'Refused' }
     if (typeof id !== 'string' || typeof raw !== 'string') return snapshot()
     const a = accounts.find((x) => x.id === id)
     if (!a) return snapshot()
@@ -2248,6 +2251,17 @@ function createWindow(): BrowserWindow {
 }
 
 app.whenReady().then(async () => {
+  // Proxy passwords: encrypted with the OS keyring when there is one; settings.json entries from older versions move over.
+  setProxyAuthCodec({
+    available: () => safeStorage.isEncryptionAvailable(),
+    encrypt: (t) => safeStorage.encryptString(t),
+    decrypt: (b) => safeStorage.decryptString(b)
+  })
+  try {
+    migrateProxyAuth(dir)
+  } catch (err) {
+    appendEvent(dir, `proxy sign-in migration failed ${String((err as Error)?.message ?? err)}`)
+  }
   await identities.migrate().catch((err) => console.warn('[guisedesk] sign-in migration failed:', err))
   identities.start()
   appendEvent(dir, `start v${version} electron ${process.versions.electron}`)

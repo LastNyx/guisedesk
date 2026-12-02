@@ -371,5 +371,5 @@ export function dropLegacySetting(dir: string): void {
   }
   if (!all || typeof all !== 'object' || !('shareGoogleSignIn' in all)) return
   delete all.shareGoogleSignIn
-  writeAtomic(f, JSON.stringify(all, null, 2))
+  writeAtomic(f, JSON.stringify(all, null, 2), undefined, 0o600)
 }
