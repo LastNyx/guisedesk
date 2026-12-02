@@ -68,7 +68,7 @@ describe('sign-in redirect allow-list (07)', () => {
     expect(signInHostAllowed('https://ssl.gstatic.com/a', wa, false)).toBe(false)
   })
   it('still refuses look-alikes', () => {
-    for (const u of ['https://accounts.google.evil.io/', 'https://accounts.google.com.evil.io/', 'https://accounts.youtube.com.evil.io/', 'https://evilaccounts.youtube.com/', 'http://accounts.youtube.com/', 'https://login.live.com.evil.io/', 'https://idmsa.apple.com.evil.io/', 'https://myaccount.google.com.evil.io/', 'https://accounts.google.co.evil.io/'])
+    for (const u of ['https://accounts.google.evil.io/', 'https://accounts.google.com.evil.io/', 'https://accounts.youtube.com.evil.io/', 'https://evilaccounts.youtube.com/', 'http://accounts.youtube.com/', 'https://login.live.com.evil.io/', 'https://idmsa.apple.com.evil.io/', 'https://myaccount.google.com.evil.io/', 'https://accounts.google.co.evil.io/', 'https://accounts.google.xyz/', 'https://accounts.google.top/'])
       expect(signInHostAllowed(u, wa), u).toBe(false)
   })
 })

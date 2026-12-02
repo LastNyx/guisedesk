@@ -30,7 +30,7 @@ export const PROVIDERS: Record<string, Provider> = {
     signInHosts: ['accounts.google.com'],
     redirectHosts: ['accounts.google.com', 'accounts.youtube.com', 'myaccount.google.com'],
     topFrameHosts: ['ssl.gstatic.com', 'www.gstatic.com'],
-    redirectPattern: /^accounts\.google\.(?:[a-z]{2,3}|com?\.[a-z]{2})$/,
+    redirectPattern: /^accounts\.google\.(?:com|[a-z]{2}|com?\.[a-z]{2})$/,
     loginCookie: /^(SID|__Secure-[0-9]*PSID)$/
   }
   // microsoft: { cookieDomain: 'live.com' + 'microsoftonline.com', signInHosts: ['login.live.com', 'login.microsoftonline.com'] }

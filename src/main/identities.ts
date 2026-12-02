@@ -54,6 +54,8 @@ export interface Identity {
   label: string
   state: 'signed-in' | 'signed-out'
   createdAt: number
+  /** Made from PR #3's shared store (D74); its presence means the migration already ran. */
+  legacy?: true
 }
 
 const file = (dir: string) => join(dir, 'identities.json')
@@ -328,7 +330,8 @@ export function createIdentities(deps: IdentityDeps) {
         throw err
       }
       const logins = have.filter((c) => PROVIDERS.google.loginCookie.test(c.name))
-      if (logins.length) {
+      // A crash or failed delete after the identity was saved must not make a second one on the next start.
+      if (logins.length && !list.some((i) => i.legacy)) {
         // Copy into a fresh store first; the identity exists only once the copy is verified, the old store goes last.
         const id = newId()
         const partition = identityPartition(id)
@@ -344,7 +347,7 @@ export function createIdentities(deps: IdentityDeps) {
           await deps.destroy(partition).catch(() => {})
           throw err
         }
-        const i: Identity = { id, provider: 'google', label: lowestLabel('google'), state: 'signed-in', createdAt: now() }
+        const i: Identity = { id, provider: 'google', label: lowestLabel('google'), state: 'signed-in', createdAt: now(), legacy: true }
         list = [...list, i]
         persist()
         hookStore(i)

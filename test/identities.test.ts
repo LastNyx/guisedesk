@@ -54,6 +54,7 @@ function setup(accounts: Account[], opts: { newId?: () => string } = {}) {
     return s
   }
   const destroyed: string[] = []
+  const hooks: { failDestroy?: (partition: string) => boolean } = {}
   const events: { type: string; identityId?: string }[] = []
   let n = 0
   const eng = createIdentities({
@@ -68,6 +69,7 @@ function setup(accounts: Account[], opts: { newId?: () => string } = {}) {
       else delete a.signIn
     },
     destroy: async (partition) => {
+      if (hooks.failDestroy?.(partition)) throw new Error('rm failed')
       destroyed.push(partition)
       stores.get(partition)?.jar.clear()
     },
@@ -75,7 +77,7 @@ function setup(accounts: Account[], opts: { newId?: () => string } = {}) {
     newId: opts.newId ?? (() => `id${++n}`),
     now: () => 1000
   })
-  return { dir, stores, cookies, eng, destroyed, events, accounts }
+  return { dir, stores, cookies, eng, destroyed, events, accounts, hooks }
 }
 /** Partition of an account in these tests (no sharers unless shareWith). */
 const part = (a: { id: string; shareWith?: string }) => `persist:${a.shareWith ?? a.id}`
@@ -422,6 +424,17 @@ describe('migration (D74)', () => {
     await expect(t.eng.migrate()).rejects.toThrow()
     expect(t.destroyed).not.toContain(OLD)
     expect(t.eng.list()).toEqual([])
+  })
+  it('a failed delete after a good copy never makes a second identity on the next start', async () => {
+    const t = setup([])
+    t.cookies(OLD).jar.set('x', SID)
+    t.hooks.failDestroy = (p) => p === OLD
+    await expect(t.eng.migrate()).rejects.toThrow('rm failed')
+    expect(t.eng.list().map((i) => i.label)).toEqual(['Google 1'])
+    t.hooks.failDestroy = undefined
+    await t.eng.migrate()
+    expect(t.eng.list().map((i) => i.label)).toEqual(['Google 1'])
+    expect(t.destroyed).toContain(OLD)
   })
   it('an empty old store (no login) is just deleted', async () => {
     const t = setup([])
