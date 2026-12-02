@@ -14,7 +14,7 @@ import { presetFor, CHROME_UA } from './presets'
 import { redirectAllowed, route } from './links'
 import { candidatesFor, homesOf, pickTarget, siblingsFor } from './servicelinks'
 import { acceptPopupRequest, createPopups, openTarget } from './popups'
-import { signInHostAllowed, signInWindow, windowsToClose } from './signin'
+import { createRefuse, shouldCheckNav, signInHostAllowed, signInWindow, windowsToClose } from './signin'
 import { blockedLine, isGesture, isSignIn, loadBlocking, popupBlocked, saveBlocking, type BlockingSettings } from './blocking'
 import { createAdblock } from './adblock'
 import { createIdentities, type CookieStore } from './identities'
@@ -377,19 +377,18 @@ function hookSignInWindows(wc: Electron.WebContents, a: Account): void {
       return { action: 'deny' }
     })
     // Only sign-in providers and the opener's own service; anything else goes to the browser and the pop-up closes.
-    const refuse = (url: string): void => {
-      if (/^https?:\/\//i.test(url)) openOut(url)
+    const refuse = createRefuse(openOut, () => {
       if (!w.isDestroyed()) w.close()
-    }
-    const guard = (e: { url: string; preventDefault: () => void }): void => {
-      if (signInHostAllowed(e.url, a)) return
+    })
+    const guard = (e: { url: string; preventDefault: () => void; isMainFrame?: boolean }): void => {
+      if (signInHostAllowed(e.url, a, e.isMainFrame ?? true)) return
       e.preventDefault()
       refuse(e.url)
     }
     cw.on('will-navigate', guard)
     cw.on('will-redirect', guard)
     cw.on('did-start-navigation', (d) => {
-      if (d.isMainFrame && !signInHostAllowed(d.url, a)) refuse(d.url)
+      if (shouldCheckNav(d) && !signInHostAllowed(d.url, a, true)) refuse(d.url)
     })
     cw.on('before-input-event', (e, input) => {
       if (input.type === 'keyDown' && input.key === 'Escape') {

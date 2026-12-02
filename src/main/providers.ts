@@ -7,9 +7,18 @@ export interface Provider {
   /** Cookies of this domain and its subdomains belong to the provider (never look-alikes). */
   cookieDomain: string
   signInHosts: string[]
+  /** Hosts a sign-in pop-up may be redirected through (exact, https). Separate from the pop-up trigger list. */
+  redirectHosts: string[]
+  /** Same, but only in the top frame. */
+  topFrameHosts: string[]
+  /** Extra redirect host pattern (country domains). */
+  redirectPattern?: RegExp
   /** Cookie names that mean "logged in"; a provider sign-out overwrites these with expired ones. */
   loginCookie: RegExp
 }
+
+/** Redirect hosts of providers not (yet) in PROVIDERS: Microsoft and Apple sign-in. */
+export const EXTRA_REDIRECT_HOSTS: string[] = ['login.live.com', 'account.live.com', 'login.microsoft.com', 'login.microsoftonline.com', 'appleid.apple.com', 'idmsa.apple.com']
 
 /** Data, not code: Microsoft and Apple are one entry each later. Facebook/Meta is never a provider (D69). */
 export const PROVIDERS: Record<string, Provider> = {
@@ -19,6 +28,9 @@ export const PROVIDERS: Record<string, Provider> = {
     enabled: true,
     cookieDomain: 'google.com',
     signInHosts: ['accounts.google.com'],
+    redirectHosts: ['accounts.google.com', 'accounts.youtube.com', 'myaccount.google.com'],
+    topFrameHosts: ['ssl.gstatic.com', 'www.gstatic.com'],
+    redirectPattern: /^accounts\.google\.(?:[a-z]{2,3}|com?\.[a-z]{2})$/,
     loginCookie: /^(SID|__Secure-[0-9]*PSID)$/
   }
   // microsoft: { cookieDomain: 'live.com' + 'microsoftonline.com', signInHosts: ['login.live.com', 'login.microsoftonline.com'] }

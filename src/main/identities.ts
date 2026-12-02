@@ -152,18 +152,28 @@ export function createIdentities(deps: IdentityDeps) {
     emit({ type: 'changed' })
   }
 
+  /** Sign out only if, on the next tick, no login cookie is left on the provider's domain in the member the expiry came from. */
+  async function confirmSignOut(i: Identity, from: CookieStore): Promise<void> {
+    await new Promise((r) => setTimeout(r, 0))
+    const p = providerOf(i.provider)!
+    const left = (await from.get({ domain: p.cookieDomain })).some((c) => isProviderCookie(i.provider, c.domain) && p.loginCookie.test(c.name))
+    if (!left && i.state === 'signed-in' && find(i.id)) await signOut(i)
+  }
+
   function changed(i: Identity, from: CookieStore, c: Cookie, cause: string, removed: boolean): void {
     if (!isProviderCookie(i.provider, c.domain)) return
     const login = providerOf(i.provider)!.loginCookie.test(c.name)
     if (removed && cause === 'expired_overwrite' && login) {
-      if (i.state === 'signed-in') void signOut(i)
+      // A page may expire a duplicate/host-only copy while the real login stays: look again on the next tick.
+      if (i.state === 'signed-in') void quiet(confirmSignOut(i, from))
       return
     }
     if (i.state === 'signed-out') {
       if (removed || !login) return // leftovers of the sign-out
-      i.state = 'signed-in' // signed in again
+      i.state = 'signed-in' // signed in again: the member that got the login seeds all the others and the store
       persist()
       emit({ type: 'changed' })
+      for (const m of [...members(i), deps.cookies(identityPartition(i.id))]) if (m !== from) void quiet(copyAll(from, m, i))
     }
     // Only a page signing out (it overwrites with an expired cookie) passes a removal on. A replaced value arrives
     // as its own event; logging out or removing one GuiseDesk account (explicit) keeps the login for the others.
@@ -286,12 +296,35 @@ export function createIdentities(deps: IdentityDeps) {
       dropLegacySetting(dir)
       if (deps.exists && !deps.exists(LEGACY_PARTITION)) return
       const old = deps.cookies(LEGACY_PARTITION)
-      const have = (await old.get({ domain: 'google.com' }).catch(() => [])).filter((c) => isGoogleCookie(c.domain))
-      if (have.some((c) => PROVIDERS.google.loginCookie.test(c.name))) {
-        const made = await api.create('google')
-        const store = deps.cookies(made.partition)
-        for (const c of have) await quiet(store.set(setDetails(c)))
-        await quiet(store.flushStore?.() ?? Promise.resolve())
+      let have: Cookie[]
+      try {
+        have = (await old.get({ domain: 'google.com' })).filter((c) => isGoogleCookie(c.domain))
+      } catch (err) {
+        log(`migration: could not read the old Google store, keeping it: ${String((err as Error)?.message ?? err)}`)
+        throw err
+      }
+      const logins = have.filter((c) => PROVIDERS.google.loginCookie.test(c.name))
+      if (logins.length) {
+        // Copy into a fresh store first; the identity exists only once the copy is verified, the old store goes last.
+        const id = newId()
+        const partition = identityPartition(id)
+        const store = deps.cookies(partition)
+        try {
+          for (const c of have) await store.set(setDetails(c))
+          await store.flushStore?.()
+          const now2 = await store.get({ domain: 'google.com' })
+          const missing = logins.filter((c) => !now2.some((n) => n.name === c.name && (n.domain ?? '').replace(/^\./, '') === (c.domain ?? '').replace(/^\./, '')))
+          if (missing.length) throw new Error(`copy not verified (missing ${missing.map((c) => c.name).join(', ')})`)
+        } catch (err) {
+          log(`migration failed, keeping the old Google store: ${String((err as Error)?.message ?? err)}`)
+          await deps.destroy(partition).catch(() => {})
+          throw err
+        }
+        const i: Identity = { id, provider: 'google', label: lowestLabel('google'), state: 'signed-in', createdAt: now() }
+        list = [...list, i]
+        persist()
+        hookStore(i)
+        emit({ type: 'changed' })
         log('migrated the shared Google sign-in to an identity')
       }
       await deps.destroy(LEGACY_PARTITION)

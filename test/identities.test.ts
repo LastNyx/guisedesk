@@ -245,6 +245,62 @@ describe('sign-out', () => {
   })
 })
 
+describe('sign-out detection (07)', () => {
+  it('an expired SID on one domain while .google.com SID remains is no sign-out', async () => {
+    const a = acc('a')
+    const t = setup([a])
+    const i = await t.eng.create('google')
+    await t.eng.linkAccount('a', 'google', i.id)
+    t.eng.attach(part(a))
+    const s = t.cookies(part(a))
+    s.page(SID)
+    await tick()
+    s.signOut({ ...SID, domain: 'accounts.google.com', hostOnly: true })
+    await tick()
+    await tick()
+    expect(t.eng.list()[0].state).toBe('signed-in')
+    expect(t.cookies(i.partition).names()).toEqual(['SID'])
+  })
+  it('signs out when no login cookie is left', async () => {
+    const a = acc('a')
+    const t = setup([a])
+    const i = await t.eng.create('google')
+    await t.eng.linkAccount('a', 'google', i.id)
+    t.eng.attach(part(a))
+    const s = t.cookies(part(a))
+    s.page(SID)
+    await tick()
+    s.signOut(SID)
+    await tick()
+    await tick()
+    expect(t.eng.list()[0].state).toBe('signed-out')
+  })
+  it('after signing in again every member and the store hold the full set', async () => {
+    const a = acc('a'), b = acc('b')
+    const t = setup([a, b])
+    const i = await t.eng.create('google')
+    await t.eng.linkAccount('a', 'google', i.id)
+    await t.eng.linkAccount('b', 'google', i.id)
+    t.eng.attach(part(a))
+    t.eng.attach(part(b))
+    t.cookies(part(a)).page(SID)
+    await tick()
+    t.cookies(part(a)).signOut(SID)
+    await tick()
+    await tick()
+    expect(t.eng.list()[0].state).toBe('signed-out')
+    // the login arrives in a, SID first and the rest are already there before the flip is seen
+    const sa = t.cookies(part(a))
+    sa.jar.set('n', { name: 'NID', value: 'n', domain: '.google.com', path: '/' })
+    sa.jar.set('p', { name: '__Secure-1PSID', value: 'p', domain: '.google.com', path: '/' })
+    sa.page(SID)
+    await tick()
+    await tick()
+    expect(t.eng.list()[0].state).toBe('signed-in')
+    for (const s of [t.cookies(part(b)), t.cookies(i.partition)]) expect(s.names()).toEqual(['NID', 'SID', '__Secure-1PSID'])
+  })
+})
+
 describe('unlink / switch', () => {
   it('unlink removes provider cookies from that account only and leaves the group', async () => {
     const a = acc('a'), b = acc('b')
@@ -328,6 +384,44 @@ describe('migration (D74)', () => {
     expect(JSON.parse(readFileSync(join(t.dir, 'settings.json'), 'utf8'))).toEqual({ dnd: true })
     await t.eng.migrate() // second run: nothing new
     expect(t.eng.list()).toHaveLength(1)
+  })
+  it('a failing get throws, keeps the old store and creates no identity', async () => {
+    const t = setup([])
+    t.cookies(OLD).jar.set('x', SID)
+    t.cookies(OLD).get = async () => {
+      throw new Error('boom')
+    }
+    await expect(t.eng.migrate()).rejects.toThrow('boom')
+    expect(t.destroyed).toEqual([])
+    expect(t.eng.list()).toEqual([])
+  })
+  it('a failing set keeps the old store and rolls the identity back; a retry makes "Google 1" again', async () => {
+    const t = setup([])
+    t.cookies(OLD).jar.set('x', SID)
+    t.cookies(OLD).jar.set('y', { ...SID, name: 'NID', value: 'n' })
+    const idp = t.cookies('persist:idp-id1')
+    const realSet = idp.set
+    idp.set = async (d) => {
+      if (d.name === 'NID') throw new Error('disk')
+      return realSet(d)
+    }
+    await expect(t.eng.migrate()).rejects.toThrow()
+    expect(t.destroyed).not.toContain(OLD)
+    expect(t.eng.list()).toEqual([])
+    expect(existsSync(join(t.dir, 'identities.json'))).toBe(false)
+    idp.set = realSet
+    await t.eng.migrate()
+    expect(t.eng.list().map((i) => i.label)).toEqual(['Google 1'])
+    expect(t.destroyed).toContain(OLD)
+  })
+  it('deletes the old store only when the new one verifies', async () => {
+    const t = setup([])
+    t.cookies(OLD).jar.set('x', SID)
+    const idp = t.cookies('persist:idp-id1')
+    idp.set = async () => {} // claims success, stores nothing
+    await expect(t.eng.migrate()).rejects.toThrow()
+    expect(t.destroyed).not.toContain(OLD)
+    expect(t.eng.list()).toEqual([])
   })
   it('an empty old store (no login) is just deleted', async () => {
     const t = setup([])
