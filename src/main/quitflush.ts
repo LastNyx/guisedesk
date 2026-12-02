@@ -17,7 +17,13 @@ export function createQuitFlush(d: QuitFlushDeps) {
         e.preventDefault()
         return
       }
-      const pending = d.flushAll()
+      let pending: Promise<unknown>[]
+      try {
+        pending = d.flushAll()
+      } catch (err) {
+        // A throwing flush must never block quitting: treat it as one failed flush and exit once.
+        pending = [Promise.reject(err)]
+      }
       if (!pending.length) return
       started = true
       e.preventDefault()
@@ -26,7 +32,7 @@ export function createQuitFlush(d: QuitFlushDeps) {
       finished = Promise.race([Promise.allSettled(pending).then(() => undefined), timeout]).then(() => {
         clearTimeout(timer)
         d.exit(0)
-      })
+      }).catch(() => d.exit(0))
     },
     /** Signals share the quit path; while a flush runs, quit is already in progress. */
     signal(): void {

@@ -1,7 +1,7 @@
 // Pure validation for the Add account form; shared by the dialog and the store (no fs, no electron).
 import { CUSTOM_PRESET_ID, presetFor } from './presets'
 import { providerOf } from './providers'
-import { shareHosts } from './sharing'
+import { isPartitionHost, shareHosts } from './sharing'
 
 export interface NewAccountInput {
   serviceId: string
@@ -68,7 +68,7 @@ export function checkLink(
   if (!(providerOf(provider)?.enabled === true)) return 'Unknown sign-in provider'
   const a = accounts.find((x) => x.id === accountId)
   if (!a) return 'Unknown account'
-  if (a.shareWith) return 'This account shares its login with another account; change the link on that one'
+  if (!isPartitionHost(a, accounts)) return 'This account shares its login with another account; change the link on that one'
   if (identityId !== null && identityId !== NO_LINK && !identities.some((i) => i.id === identityId && i.provider === provider)) return 'Unknown sign-in account'
   return null
 }

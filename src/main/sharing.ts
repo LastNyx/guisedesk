@@ -31,3 +31,45 @@ export function defaultShare(serviceId: string, accounts: Shareable[]): string |
 /** Every account whose session is this account's partition (itself included). */
 export const onPartition = <T extends { id: string; shareWith?: string }>(a: { id: string; shareWith?: string }, accounts: T[]): T[] =>
   accounts.filter((x) => partitionKey(x) === partitionKey(a))
+
+/**
+ * The account that owns a partition's settings (Google link, proxy, extensions): the account named by the partition
+ * key when it is there and not itself a sharer; when that host was removed (D36 keeps the partition), the first
+ * remaining member on it. Undefined when the account is not on a known partition.
+ */
+export function partitionHost<T extends { id: string; shareWith?: string }>(a: { id: string; shareWith?: string }, accounts: T[]): T | undefined {
+  const key = partitionKey(a)
+  const named = accounts.find((x) => x.id === key)
+  if (named) return named.shareWith ? undefined : named
+  return accounts.find((x) => partitionKey(x) === key)
+}
+
+/** Whether this account is the host of its partition (so it, and only it, may change the link, proxy and extensions). */
+export const isPartitionHost = (a: { id: string; shareWith?: string }, accounts: { id: string; shareWith?: string }[]): boolean =>
+  partitionHost(a, accounts)?.id === a.id
+
+export interface HandOver {
+  id: string
+  extensions: string[]
+  signIn?: Record<string, string | undefined>
+  proxy?: string
+}
+
+/**
+ * Removing a host that still has members: the first remaining member becomes the host of the kept partition and
+ * takes its extensions (union, host's first), sign-in links and proxy. Null when nothing needs moving.
+ */
+export function handOverHost(
+  removedId: string,
+  accounts: { id: string; shareWith?: string; extensions?: string[]; signIn?: Record<string, string | undefined>; proxy?: string }[]
+): HandOver | null {
+  const gone = accounts.find((x) => x.id === removedId)
+  if (!gone || gone.shareWith) return null
+  const next = accounts.find((x) => x.id !== removedId && x.shareWith === removedId)
+  if (!next) return null
+  const extensions = [...(gone.extensions ?? [])]
+  for (const id of next.extensions ?? []) if (!extensions.includes(id)) extensions.push(id)
+  const hasLink = !!gone.signIn && Object.keys(gone.signIn).length > 0
+  if (!gone.extensions?.length && !hasLink && !gone.proxy) return null
+  return { id: next.id, extensions, ...(hasLink ? { signIn: { ...next.signIn, ...gone.signIn } } : {}), ...(gone.proxy ? { proxy: gone.proxy } : {}) }
+}

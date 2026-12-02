@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Account } from './accounts'
 import { writeAtomic } from './atomic'
-import { onPartition, partitionOf } from './sharing'
+import { isPartitionHost, onPartition, partitionHost, partitionOf } from './sharing'
 import { isGoogleCookie, isProviderCookie, PROVIDERS, providerOf } from './providers'
 import { checkLink, NO_LINK } from './validate'
 
@@ -76,11 +76,17 @@ export function saveIdentities(dir: string, list: Identity[]): void {
 /** Partition of an identity's private store. */
 export const identityPartition = (id: string): string => `persist:idp-${id}`
 
+/** The host of a partition: the first account on it, resolved to its partition host. */
+function hostOnPartition<T extends Pick<Account, 'id' | 'shareWith'>>(accounts: T[], partition: string): T | undefined {
+  const m = accounts.find((a) => partitionOf(a) === partition)
+  return m ? partitionHost(m, accounts) : undefined
+}
+
 /** The identity an account uses for a provider: a sharer (D36) reads it from its host. */
 export function linkedIdentity(accounts: Pick<Account, 'id' | 'shareWith' | 'signIn'>[], accountId: string, provider: string): string | undefined {
   const a = accounts.find((x) => x.id === accountId)
   if (!a) return undefined
-  const host = a.shareWith ? accounts.find((x) => x.id === a.shareWith) : a
+  const host = partitionHost(a, accounts)
   return (host?.signIn as Record<string, string | undefined> | undefined)?.[provider]
 }
 
@@ -140,7 +146,8 @@ export function createIdentities(deps: IdentityDeps) {
   /** Cookie stores of an identity's group: its own store plus the (deduped) sessions of linked accounts. */
   function members(i: Identity): CookieStore[] {
     const parts = new Set<string>([identityPartition(i.id)])
-    for (const a of deps.accounts()) if (!a.shareWith && (a.signIn as Record<string, string | undefined> | undefined)?.[i.provider] === i.id) parts.add(partitionOf(a))
+    const all = deps.accounts()
+    for (const a of all) if (isPartitionHost(a, all) && (a.signIn as Record<string, string | undefined> | undefined)?.[i.provider] === i.id) parts.add(partitionOf(a))
     return [...parts].map((p) => deps.cookies(p))
   }
 
@@ -285,7 +292,7 @@ export function createIdentities(deps: IdentityDeps) {
           const accounts = deps.accounts()
           for (const id of providerIds()) {
             if (!isProviderCookie(id, c.domain)) continue
-            const host = accounts.find((a) => partitionOf(a) === partition && !a.shareWith)
+            const host = hostOnPartition(accounts, partition)
             const link = (host?.signIn as Record<string, string | undefined> | undefined)?.[id]
             const i = link ? find(link) : undefined
             if (i && i.provider === id) changed(i, ses, c, cause, removed)
@@ -293,7 +300,7 @@ export function createIdentities(deps: IdentityDeps) {
         })
       }
       const accounts = deps.accounts()
-      const host = accounts.find((a) => partitionOf(a) === partition && !a.shareWith)
+      const host = hostOnPartition(accounts, partition)
       if (!host) return
       for (const id of providerIds()) {
         const i = find((host.signIn as Record<string, string | undefined> | undefined)?.[id] ?? '')

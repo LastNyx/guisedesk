@@ -5,8 +5,13 @@ import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { loadProxyAuth, saveProxyAuth, setProxyAuthCodec } from '../src/main/accounts'
 import { decryptBackup, encryptBackup } from '../src/main/backup'
-import { handOverExtensions, loadWhenWanted, toggleHost, wantedForPartition } from '../src/main/extensions'
+import { loadWhenWanted, toggleHost, wantedForPartition } from '../src/main/extensions'
 import { credentialForAccount, proxyAccountFor } from '../src/main/proxy'
+import { handOverHost } from '../src/main/sharing'
+const handOverExtensions = (a: Parameters<typeof handOverHost>[1], id: string) => {
+  const r = handOverHost(id, a)
+  return r && r.extensions.length ? { id: r.id, extensions: r.extensions } : null
+}
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'gd-fix09-'))
 const EXT = 'a'.repeat(32)

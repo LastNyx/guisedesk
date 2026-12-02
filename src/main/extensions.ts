@@ -4,6 +4,9 @@
 import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeAtomic } from './atomic'
+import { partitionHost } from './sharing'
+
+export { partitionHost }
 
 export interface InstalledExtension {
   id: string
@@ -155,34 +158,6 @@ export function wantedForPartition(
 ): string[] {
   const host = partitionHost(a, accounts)
   return host ? enabledFor(host, installed) : []
-}
-
-/**
- * The account that owns a partition's extension list: the account named by the partition key when it is there and
- * not itself a sharer; when that host was removed (D36 keeps the partition), the first remaining member on it.
- */
-export function partitionHost<T extends { id: string; shareWith?: string }>(a: { id: string; shareWith?: string }, accounts: T[]): T | undefined {
-  const key = a.shareWith ?? a.id
-  const named = accounts.find((x) => x.id === key)
-  if (named) return named.shareWith ? undefined : named
-  return accounts.find((x) => (x.shareWith ?? x.id) === key)
-}
-
-/**
- * Removing a host that has sharers: its extension list moves to the first remaining member, who becomes the host of
- * the kept partition. Null when nothing needs moving.
- */
-export function handOverExtensions(
-  accounts: { id: string; shareWith?: string; extensions?: string[] }[],
-  removedId: string
-): { id: string; extensions: string[] } | null {
-  const gone = accounts.find((x) => x.id === removedId)
-  if (!gone || gone.shareWith || !gone.extensions?.length) return null
-  const next = accounts.find((x) => x.id !== removedId && x.shareWith === removedId)
-  if (!next) return null
-  const merged = [...gone.extensions]
-  for (const id of next.extensions ?? []) if (!merged.includes(id)) merged.push(id)
-  return { id: next.id, extensions: merged }
 }
 
 /** The last check before loadExtension: skips it when the extension was removed or loaded meanwhile. */

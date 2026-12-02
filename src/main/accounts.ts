@@ -6,6 +6,7 @@ import { PARTS, type Part } from '../preload/blur'
 import { clampSplit } from './layout'
 import { checkShare, validateNewAccount, type NewAccountInput } from './validate'
 import type { ProxyCredential } from './proxy'
+import type { HandOver } from './sharing'
 
 export interface Account {
   id: string
@@ -126,6 +127,27 @@ export function setKeepDeleted(dir: string, id: string, keepDeleted: boolean): A
 export function setExtensions(dir: string, id: string, extensions: string[]): Account[] {
   const accounts = loadAccounts(dir).map((a) => (a.id === id ? { ...a, extensions } : a))
   saveAccounts(dir, accounts)
+  return accounts
+}
+
+/**
+ * Removing a host (D36 keeps its partition): the new host takes the extensions, sign-in links and proxy, and the proxy
+ * sign-in entry (keyed by the host's id) moves with it. Run after the old host is gone.
+ */
+export function applyHandOver(dir: string, h: HandOver, removedId: string): Account[] {
+  const accounts = loadAccounts(dir).map((a) => {
+    if (a.id !== h.id) return a
+    return { ...a, extensions: h.extensions, ...(h.signIn ? { signIn: h.signIn as Account['signIn'] } : {}), ...(h.proxy ? { proxy: h.proxy } : {}) }
+  })
+  saveAccounts(dir, accounts)
+  const { creds, kept } = readProxyAuth(dir)
+  if (removedId in creds || removedId in kept) {
+    if (removedId in creds) creds[h.id] = creds[removedId]
+    else kept[h.id] = kept[removedId]
+    delete creds[removedId]
+    delete kept[removedId]
+    writeProxyAuth(dir, creds, kept)
+  }
   return accounts
 }
 

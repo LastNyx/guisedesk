@@ -12,10 +12,10 @@ import { logoStyle } from './logos'
 
 const props = defineProps<{
   account: {
-    id: string; serviceId: string; label: string; colour: string; idlePolicy?: string; muted?: boolean; blurMedia?: boolean; blurParts?: Record<string, boolean>; keepDeleted?: boolean; keeperUnavailable?: boolean; extensions?: string[]; extError?: string; shareWith?: string; proxy?: string; proxyUser?: string; signIn?: { google?: string }
+    id: string; serviceId: string; label: string; colour: string; idlePolicy?: string; muted?: boolean; blurMedia?: boolean; blurParts?: Record<string, boolean>; keepDeleted?: boolean; keeperUnavailable?: boolean; extensions?: string[]; extError?: string; shareWith?: string; hostId?: string; isHost?: boolean; proxy?: string; proxyUser?: string; signIn?: { google?: string }
     custom?: { name: string; icon?: string }
   }
-  accounts?: { id: string; serviceId: string; label: string; shareWith?: string; proxy?: string; signIn?: { google?: string } }[]
+  accounts?: { id: string; serviceId: string; label: string; shareWith?: string; hostId?: string; isHost?: boolean; proxy?: string; signIn?: { google?: string } }[]
   /** Saved sign-in identities (D64). */
   identities?: { id: string; provider: string; label: string; state: 'signed-in' | 'signed-out' }[]
   /** A save error from main (the address itself is checked here first). */
@@ -26,7 +26,9 @@ const emit = defineEmits<{ policy: [value: string]; mute: [muted: boolean]; blur
 const confirming = ref(false)
 const loggedOut = ref(false)
 // Shared login (D36): the host this account uses, or the others on this account's partition.
-const host = computed(() => (props.account.shareWith ? props.accounts?.find((a) => a.id === props.account.shareWith) : undefined))
+// isHost/hostId come from main (the first remaining member is the host once the original is removed).
+const isHost = computed(() => props.account.isHost ?? !props.account.shareWith)
+const host = computed(() => (isHost.value ? undefined : props.accounts?.find((a) => a.id === (props.account.hostId ?? props.account.shareWith))))
 const others = computed(() => onPartition(props.account, props.accounts ?? []).filter((a) => a.id !== props.account.id))
 const alsoOut = computed(() => others.value.map((a) => a.label).join(', '))
 const BLUR_PARTS = [['messages', 'Messages and media'], ['previews', 'Chat list previews'], ['avatars', 'Profile photos'], ['names', 'Names']] as const
@@ -97,7 +99,7 @@ function logout() {
         <span v-for="c in SLEEP_CHOICES" :key="c.value" :class="{ sel: c.value === effectiveChoice(account) }" @click="emit('policy', c.value)">{{ c.label }}</span>
       </div>
       <div class="lbl">Network</div>
-      <div v-if="account.shareWith" class="hint follow">Uses the proxy of {{ host?.label ?? 'its shared login' }}</div>
+      <div v-if="!isHost" class="hint follow">Uses the proxy of {{ host?.label ?? 'its shared login' }}</div>
       <template v-else>
         <div class="pseg proxyseg">
           <span :class="{ sel: proxyMode === 'direct' }" @click="chooseDirect">Direct</span>
@@ -132,8 +134,8 @@ function logout() {
       <div class="lbl">Google sign-in</div>
       <div class="signin">
         <div class="sr">
-          <span class="t"><b class="sv">{{ linkLabel }}</b><span v-if="account.shareWith">Set on {{ host?.label ?? 'its shared login' }}</span></span>
-          <template v-if="!account.shareWith">
+          <span class="t"><b class="sv">{{ linkLabel }}</b><span v-if="!isHost">Set on {{ host?.label ?? 'its shared login' }}</span></span>
+          <template v-if="isHost">
             <button class="btn edit" @click="picking = true">{{ link ? 'Change...' : 'Link...' }}</button>
             <button v-if="link && link !== 'none'" class="btn unl" @click="unlinking = true">Unlink</button>
             <button v-else-if="link === 'none'" class="btn unl" @click="emit('signin', { kind: 'unlink' })">Reset</button>

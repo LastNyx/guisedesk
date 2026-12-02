@@ -27,6 +27,9 @@ interface AccountRow {
   zoom?: number
   idlePolicy?: string
   shareWith?: string
+  /** Id of the partition's host (first remaining member when the original host was removed) and whether this account is it. */
+  hostId?: string
+  isHost?: boolean
   /** Linked sign-in identity per provider (D64); 'none' = this account only. */
   signIn?: { google?: string }
   /** Proxy address in effect for this account (D63), without credentials. A shared login shows its host's proxy. */

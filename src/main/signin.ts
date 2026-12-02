@@ -3,6 +3,7 @@ import type { Account } from './accounts'
 import { isSignIn } from './blocking'
 import { sameService } from './links'
 import { EXTRA_REDIRECT_HOSTS, PROVIDERS } from './providers'
+import { isPartitionHost, partitionHost } from './sharing'
 import { NO_LINK } from './validate'
 
 /** Redirect allow-list per provider (separate from the pop-up trigger list in blocking.ts): https only, exact hosts. */
@@ -75,7 +76,7 @@ type LinkRow = { id: string; shareWith?: string; signIn?: Record<string, string 
 export function signInTarget(accounts: LinkRow[], accountId: string, provider: string): { action: 'picker' | 'open'; hostId: string } {
   const a = accounts.find((x) => x.id === accountId)
   if (!a) return { action: 'open', hostId: accountId }
-  const host = a.shareWith ? (accounts.find((x) => x.id === a.shareWith) ?? a) : a
+  const host = partitionHost(a, accounts) ?? a
   return { action: host.signIn?.[provider] ? 'open' : 'picker', hostId: host.id }
 }
 
@@ -100,7 +101,7 @@ export function pickerOptions(
   return identities
     .filter((i) => i.provider === provider)
     .map((i) => {
-      const others = accounts.filter((a) => a.id !== hostId && !a.shareWith && a.signIn?.[provider] === i.id)
+      const others = accounts.filter((a) => a.id !== hostId && isPartitionHost(a, accounts) && a.signIn?.[provider] === i.id)
       return { id: i.id, label: i.label, state: i.state, proxyDiffers: others.some((a) => (proxyOf(a as never) || '') !== mine) }
     })
 }

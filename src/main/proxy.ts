@@ -1,6 +1,6 @@
 // Per-account proxy (D63): address parsing, the rules handed to session.setProxy, the menu labels and
 // proxy sign-in matching. Plain TS, no electron import: the renderer validates with the same code.
-import { partitionKey } from './sharing'
+import { partitionHost } from './sharing'
 
 export const PROXY_SCHEMES = ['http', 'https', 'socks5'] as const
 export type ProxyScheme = (typeof PROXY_SCHEMES)[number]
@@ -84,9 +84,9 @@ interface ProxyHolder {
   proxy?: string
 }
 
-/** The account whose session (and proxy) this one uses (D36): its shared-login host, else itself. */
+/** The account whose session (and proxy) this one uses (D36): the partition's host (first member once the original is gone). */
 export function proxyHostOf<T extends ProxyHolder>(a: ProxyHolder, accounts: T[]): T | undefined {
-  return a.shareWith ? accounts.find((x) => x.id === a.shareWith) : (a as T)
+  return partitionHost(a, accounts)
 }
 
 /** The proxy address in effect for an account; a shared login follows its host. */
@@ -112,7 +112,7 @@ export function credentialForAccount(
   if (!owner?.proxy) return undefined
   const p = parseProxy(owner.proxy)
   if (!p.ok || proxyEndpoint(p.value) !== `${host.toLowerCase()}:${port}`) return undefined
-  return auth[partitionKey(owner)]
+  return auth[owner.id]
 }
 
 /**

@@ -5,7 +5,7 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, nativeImage, powerMonitor, safeStorage, session, shell, WebContentsView } from 'electron'
 import { appRoot, dataDir, devUnlocked } from './paths'
-import { addAccount, IDLE_POLICIES, loadAccounts, loadDisabled, loadDnd, loadIdleMinutes, loadProxyAuth, loadQuietWorkHours, migrateProxyAuth, setProxyAuthCodec, loadSchedule, loadSplit, saveProxyAuth, saveSchedule, saveSplit, saveQuietWorkHours, loadSelected, loadSidebarCollapsed, saveSidebarCollapsed, loadSidebarLayout, saveSidebarLayout, orderedAccounts, saveDnd, saveSelected, setAccountProxy, setIdlePolicy, reorderAccounts, setMuted, setBlurMedia, setBlurPart, setKeepDeleted, setExtensions, setServiceEnabled, setSignIn, setZoom, type Account, type SplitState } from './accounts'
+import { addAccount, applyHandOver, IDLE_POLICIES, loadAccounts, loadDisabled, loadDnd, loadIdleMinutes, loadProxyAuth, loadQuietWorkHours, migrateProxyAuth, setProxyAuthCodec, loadSchedule, loadSplit, saveProxyAuth, saveSchedule, saveSplit, saveQuietWorkHours, loadSelected, loadSidebarCollapsed, saveSidebarCollapsed, loadSidebarLayout, saveSidebarLayout, orderedAccounts, saveDnd, saveSelected, setAccountProxy, setIdlePolicy, reorderAccounts, setMuted, setBlurMedia, setBlurPart, setKeepDeleted, setExtensions, setServiceEnabled, setSignIn, setZoom, type Account, type SplitState } from './accounts'
 import { logOut, removeAccount } from './accountops'
 import { overlay } from './composite'
 import { cacheFavicon, readIcon, type Fetcher } from './favicon'
@@ -24,7 +24,7 @@ import { createBlockState, shieldMenuItems } from './blockstate'
 import { createDispatcher } from './webrequest'
 import { ElectronChromeExtensions } from 'electron-chrome-extensions'
 import { downloadExtension } from 'electron-chrome-web-store'
-import { actionClick, checkExtensionUpdates, createExtensionFetcher, extensionsDir, listInstalled, loadUpdateTimes, parseExtensionId, parseToggle, readManifest, safeExternalUrl, saveUpdateTimes, toggled, mergeSharerExtensions, toggleHost, wantedForPartition, handOverExtensions, loadWhenWanted, type ExtensionUpdate } from './extensions'
+import { actionClick, checkExtensionUpdates, createExtensionFetcher, extensionsDir, listInstalled, loadUpdateTimes, parseExtensionId, parseToggle, readManifest, safeExternalUrl, saveUpdateTimes, toggled, mergeSharerExtensions, toggleHost, wantedForPartition, loadWhenWanted, type ExtensionUpdate } from './extensions'
 import { appendEvent, LOGIN_COOKIES, lostLogins } from './events'
 import { parseWaPage, readDirSafe, storeHasData, waStorePath, whatsappLoggedIn, WA_PAGE_SCRIPT, type WaPage } from './whatsapp'
 import { writeAtomic } from './atomic'
@@ -48,7 +48,7 @@ import { doneNotice, loadDownloads, saveDownloads, uniquePath } from './download
 import { isHelpShortcut, isSwitcherShortcut, nextZoom, switchTarget, zoomKey, type KeyInput } from './shortcuts'
 import { sidebarOrder } from './services'
 import { PARTS, partsOn, type Part } from '../preload/blur'
-import { onPartition, partitionKey, partitionOf } from './sharing'
+import { handOverHost, isPartitionHost, onPartition, partitionHost, partitionKey, partitionOf } from './sharing'
 import { credentialForAccount, proxyAccountFor, effectiveProxy, parseProxy, proxyLabel, proxyMenu, proxyRules, sameProxy, proxyHostOf } from './proxy'
 import { secondLaunch } from './singleinstance'
 import { clampSide, clampSplit, isSidebarShortcut, panelBounds as layoutBounds, splitBounds } from './layout'
@@ -1040,8 +1040,9 @@ function createWindow(): BrowserWindow {
         const row = extErrors.has(a.id) ? { ...row0, extError: extErrors.get(a.id) } : row0
         const owner = proxyHostOf(a, accounts)
         const proxy = owner?.proxy
-        const cred = proxy ? proxyAuth[partitionKey(owner!)] : undefined
-        const row1 = { ...row, ...(proxy ? { proxy } : {}), ...(cred ? { proxyUser: cred.username } : {}) }
+        const cred = proxy ? proxyAuth[owner!.id] : undefined
+        const hostAcc = partitionHost(a, accounts)
+        const row1 = { ...row, hostId: hostAcc?.id ?? a.id, isHost: !hostAcc || hostAcc.id === a.id, ...(proxy ? { proxy } : {}), ...(cred ? { proxyUser: cred.username } : {}) }
         return a.custom ? { ...row1, custom: { ...a.custom, icon: readIcon(dir, a.custom.icon) } } : row1
       }),
       selectedId,
@@ -1788,7 +1789,7 @@ function createWindow(): BrowserWindow {
     if (!accounts.some((a) => a.id === id)) return snapshot()
     if (id === splitB) endSplit()
     popups.closeFor(id)
-    const handOver = handOverExtensions(loadAccounts(dir), id)
+    const handOver = handOverHost(id, loadAccounts(dir))
     const removedKey = accounts.find((a) => a.id === id) ? partitionKey(accounts.find((a) => a.id === id)!) : undefined
     try {
       appendEvent(dir, `remove account ${id} (from the app)`)
@@ -1811,10 +1812,13 @@ function createWindow(): BrowserWindow {
     } catch (err) {
       console.error('remove account failed:', err)
     }
-    // The partition survives (D36): its first remaining member becomes the host and takes the extension list.
-    if (handOver && !loadAccounts(dir).some((x) => x.id === id) && loadAccounts(dir).some((x) => x.id === handOver.id)) setExtensions(dir, handOver.id, handOver.extensions)
+    // The partition survives (D36): its first remaining member becomes the host and takes extensions, links, proxy and proxy sign-in.
+    if (handOver && !loadAccounts(dir).some((x) => x.id === id) && loadAccounts(dir).some((x) => x.id === handOver.id)) applyHandOver(dir, handOver, id)
     accounts = orderedAccounts(loadAccounts(dir))
-    if (removedKey && !accounts.some((a) => partitionKey(a) === removedKey)) saveProxyAuth(dir, removedKey, undefined)
+    if (removedKey && !accounts.some((a) => partitionKey(a) === removedKey)) {
+      saveProxyAuth(dir, removedKey, undefined)
+      saveProxyAuth(dir, id, undefined)
+    }
     // The partition's extension set is the host's alone: re-apply it for the accounts that stay on it.
     if (removedKey) {
       for (const m of accounts.filter((x) => partitionKey(x) === removedKey)) {
@@ -1876,8 +1880,8 @@ function createWindow(): BrowserWindow {
     if (typeof id !== 'string' || typeof raw !== 'string') return snapshot()
     const a = accounts.find((x) => x.id === id)
     if (!a) return snapshot()
-    if (a.shareWith) return { error: 'This account follows the proxy of its shared login.' }
-    const key = partitionKey(a)
+    if (!isPartitionHost(a, accounts)) return { error: 'This account follows the proxy of its shared login.' }
+    const key = a.id
     const text = raw.trim()
     if (!text) {
       accounts = orderedAccounts(setAccountProxy(dir, id, undefined))
@@ -2146,12 +2150,13 @@ function createWindow(): BrowserWindow {
     if (!a) return
     const v = views.get(a.id)
     const list = extList()
-    const host = accounts.find((x) => x.id === a.shareWith) ?? a
+    const host = partitionHost(a, accounts) ?? a
+    const isHost = host.id === a.id
     const on = new Set(host.extensions ?? [])
     const items: Electron.MenuItemConstructorOptions[] = list.length
       ? list.flatMap((x) => [
           { label: x.name, enabled: on.has(x.id) && !!v, click: () => v && activateExtension(v.webContents, x.id, win) },
-          { label: a.shareWith ? `Set on ${host.label}` : `On for ${a.label}`, type: 'checkbox' as const, enabled: !a.shareWith, checked: on.has(x.id), click: () => void setAccountExtension(a.id, x.id, !on.has(x.id)).then(onExtChange) },
+          { label: isHost ? `On for ${a.label}` : `Set on ${host.label}`, type: 'checkbox' as const, enabled: isHost, checked: on.has(x.id), click: () => void setAccountExtension(a.id, x.id, !on.has(x.id)).then(onExtChange) },
           { type: 'separator' as const }
         ])
       : [{ label: 'No extensions yet', enabled: false }, { type: 'separator' as const }]

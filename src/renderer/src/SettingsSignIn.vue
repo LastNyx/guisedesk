@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 
 type Row = { id: string; provider: string; label: string; state: 'signed-in' | 'signed-out' }
-const props = defineProps<{ accounts?: { id: string; label: string; shareWith?: string; signIn?: { google?: string } }[] }>()
+const props = defineProps<{ accounts?: { id: string; label: string; shareWith?: string; isHost?: boolean; signIn?: { google?: string } }[] }>()
 const list = ref<Row[]>([])
 const editing = ref<string>()
 const draft = ref('')
@@ -14,7 +14,7 @@ onMounted(async () => {
   list.value = (await window.guisedesk.identities?.()) ?? []
 })
 
-const linked = (id: string) => (props.accounts ?? []).filter((a) => !a.shareWith && a.signIn?.google === id)
+const linked = (id: string) => (props.accounts ?? []).filter((a) => (a.isHost ?? !a.shareWith) && a.signIn?.google === id)
 const count = (id: string) => `${linked(id).length} account${linked(id).length === 1 ? '' : 's'}`
 const removeNames = computed(() => (removing.value ? linked(removing.value).map((a) => a.label) : []))
 const removeLabel = computed(() => list.value.find((i) => i.id === removing.value)?.label ?? '')
