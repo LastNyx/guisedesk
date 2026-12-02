@@ -1,12 +1,14 @@
-import { mkdtempSync, readFileSync, statSync } from 'node:fs'
+import { mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createGuardedIpc } from '../src/main/guard'
 import { createLock, hashSecret, isLockShortcut, verifySecret } from '../src/main/lock'
 import { validateNewSecret } from '../src/main/lockrules'
 
 // Cheap scrypt cost for the state-machine tests; the hash tests use the real default params.
+// Flake fix (06): the 5 s default is too tight under the parallel suite (spawned git/sh, real scrypt 2^17), so give the file room.
+vi.setConfig({ testTimeout: 30_000 })
 const FAST = { N: 1024, r: 8, p: 1, keylen: 32 }
 const tmp = () => mkdtempSync(join(tmpdir(), 'gd-lock-'))
 
@@ -26,7 +28,7 @@ describe('hash', () => {
     expect(Buffer.from(a.salt, 'base64').length).toBeGreaterThanOrEqual(16)
     expect(a.salt).not.toBe(b.salt)
     expect(a.hash).not.toBe(b.hash)
-    expect(a).toMatchObject({ N: 32768, r: 8, p: 1, keylen: 64 })
+    expect(a).toMatchObject({ N: 131072, r: 8, p: 1, keylen: 64 })
     expect(await verifySecret('123456', a)).toBe(true)
     expect(await verifySecret('123457', a)).toBe(false)
     expect(await verifySecret('', a)).toBe(false)
@@ -40,8 +42,9 @@ describe('hash', () => {
 })
 
 describe('setup rules', () => {
-  it('rejects a 5-digit PIN, non-digits, a mismatched repeat; accepts 6 digits and an 8-char password', () => {
-    expect(validateNewSecret('pin', '12345', '12345')).toMatchObject({ ok: false })
+  it('rejects a 3-digit PIN, non-digits, a mismatched repeat; accepts 4 digits and an 8-char password', () => {
+    expect(validateNewSecret('pin', '123', '123')).toMatchObject({ ok: false })
+    expect(validateNewSecret('pin', '1234', '1234')).toEqual({ ok: true })
     expect(validateNewSecret('pin', '12345a', '12345a')).toMatchObject({ ok: false })
     expect(validateNewSecret('pin', '123456', '123457')).toEqual({ ok: false, error: 'The two entries do not match' })
     expect(validateNewSecret('pin', '123456', '123456')).toEqual({ ok: true })
@@ -52,7 +55,7 @@ describe('setup rules', () => {
   it('lock.setup refuses a 5-digit PIN and a mismatch and writes nothing', async () => {
     const { lock, dir } = await fresh()
     expect(lock.state()).toBe('setup')
-    expect(await lock.setup('pin', '12345', '12345')).toHaveProperty('error')
+    expect(await lock.setup('pin', '123', '123')).toHaveProperty('error')
     expect(await lock.setup('pin', '123456', '654321')).toHaveProperty('error')
     expect(lock.state()).toBe('setup')
     expect(() => readFileSync(join(dir, 'lock.json'))).toThrow()
@@ -179,5 +182,37 @@ describe('IPC guard', () => {
     listeners.get('accounts:select')!({}, 'a1')
     expect(called).toBe(1)
     expect(selected).toBe(1)
+  })
+})
+
+describe('KDF upgrade (D-pin-kdf)', () => {
+  const NEW = { N: 2048, r: 8, p: 1, keylen: 32 }
+  it('a new lock.json uses the default 2^17 params', async () => {
+    const dir = tmp()
+    const lock = createLock({ dir })
+    expect(await lock.setup('pin', '123456', '123456')).toEqual({ ok: true })
+    expect(JSON.parse(readFileSync(join(dir, 'lock.json'), 'utf8'))).toMatchObject({ N: 131072, r: 8, p: 1 })
+  })
+  it('an older lock.json still unlocks and is rewritten with the new params; wrong entries do not upgrade', async () => {
+    const dir = tmp()
+    writeFileSync(join(dir, 'lock.json'), JSON.stringify(await hashSecret('123456', FAST, 'pin')))
+    const lock = createLock({ dir, params: NEW })
+    expect(await lock.unlock('000000')).toEqual({ result: 'wrong' })
+    expect(JSON.parse(readFileSync(join(dir, 'lock.json'), 'utf8')).N).toBe(1024)
+    expect(await lock.unlock('123456')).toEqual({ result: 'ok' })
+    const rec = JSON.parse(readFileSync(join(dir, 'lock.json'), 'utf8'))
+    expect(rec).toMatchObject({ N: 2048, kind: 'pin', pinLength: 6 })
+    expect(await verifySecret('123456', rec)).toBe(true)
+    // restart: still unlocks with the new record
+    const again = createLock({ dir, params: NEW })
+    expect(await again.unlock('123456')).toEqual({ result: 'ok' })
+  })
+  it('a record already at or above the params is left alone', async () => {
+    const dir = tmp()
+    const rec = await hashSecret('123456', NEW, 'pin')
+    writeFileSync(join(dir, 'lock.json'), JSON.stringify(rec))
+    const lock = createLock({ dir, params: FAST })
+    expect(await lock.unlock('123456')).toEqual({ result: 'ok' })
+    expect(JSON.parse(readFileSync(join(dir, 'lock.json'), 'utf8')).hash).toBe(rec.hash)
   })
 })

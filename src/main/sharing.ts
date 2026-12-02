@@ -31,3 +31,47 @@ export function defaultShare(serviceId: string, accounts: Shareable[]): string |
 /** Every account whose session is this account's partition (itself included). */
 export const onPartition = <T extends { id: string; shareWith?: string }>(a: { id: string; shareWith?: string }, accounts: T[]): T[] =>
   accounts.filter((x) => partitionKey(x) === partitionKey(a))
+
+/**
+ * The account that owns a partition's settings (Google link, proxy, extensions): the account named by the partition
+ * key when it is there and not itself a sharer; when that host was removed (D36 keeps the partition), the first
+ * remaining member on it. Undefined when the account is not on a known partition.
+ */
+export function partitionHost<T extends { id: string; shareWith?: string }>(a: { id: string; shareWith?: string }, accounts: T[]): T | undefined {
+  const key = partitionKey(a)
+  const named = accounts.find((x) => x.id === key)
+  if (named) return named.shareWith ? undefined : named
+  return accounts.find((x) => partitionKey(x) === key)
+}
+
+/** Whether this account is the host of its partition (so it, and only it, may change the link, proxy and extensions). */
+export const isPartitionHost = (a: { id: string; shareWith?: string }, accounts: { id: string; shareWith?: string }[]): boolean =>
+  partitionHost(a, accounts)?.id === a.id
+
+export interface HandOver {
+  id: string
+  extensions: string[]
+  signIn?: Record<string, string | undefined>
+  proxy?: string
+}
+
+/**
+ * Removing a partition's host (named or stand-in) while members remain: the first remaining member becomes the host
+ * and takes over its settings. Extensions are a union (host's first); sign-in links and proxy REPLACE the new host's
+ * own (absent = cleared), so leftovers from before it was a sharer never start to apply. Null when no member remains.
+ */
+export function handOverHost(
+  removedId: string,
+  accounts: { id: string; shareWith?: string; extensions?: string[]; signIn?: Record<string, string | undefined>; proxy?: string }[]
+): HandOver | null {
+  const gone = accounts.find((x) => x.id === removedId)
+  if (!gone || !isPartitionHost(gone, accounts)) return null
+  const key = partitionKey(gone)
+  // Same rule as partitionHost's fallback once `gone` is out of the list: the first remaining member on the partition.
+  const next = accounts.find((x) => x.id !== removedId && partitionKey(x) === key)
+  if (!next) return null
+  const extensions = [...(gone.extensions ?? [])]
+  for (const id of next.extensions ?? []) if (!extensions.includes(id)) extensions.push(id)
+  const hasLink = !!gone.signIn && Object.keys(gone.signIn).length > 0
+  return { id: next.id, extensions, ...(hasLink ? { signIn: { ...gone.signIn } } : {}), ...(gone.proxy ? { proxy: gone.proxy } : {}) }
+}

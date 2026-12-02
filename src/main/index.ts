@@ -1,10 +1,11 @@
 import { spawn } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, nativeImage, powerMonitor, session, shell, WebContentsView } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, nativeImage, powerMonitor, safeStorage, session, shell, WebContentsView } from 'electron'
 import { appRoot, dataDir, devUnlocked } from './paths'
-import { addAccount, IDLE_POLICIES, loadAccounts, loadDisabled, loadDnd, loadIdleMinutes, loadSelected, loadSidebarCollapsed, saveSidebarCollapsed, orderedAccounts, saveDnd, saveSelected, setIdlePolicy, reorderAccounts, setMuted, setBlurMedia, setBlurPart, setKeepDeleted, setServiceEnabled, setZoom, type Account } from './accounts'
+import { addAccount, applyHandOver, IDLE_POLICIES, loadAccounts, loadDisabled, loadDnd, loadIdleMinutes, loadProxyAuth, loadQuietWorkHours, migrateProxyAuth, setProxyAuthCodec, loadSchedule, loadSplit, saveProxyAuth, saveSchedule, saveSplit, saveQuietWorkHours, loadSelected, loadSidebarCollapsed, saveSidebarCollapsed, loadSidebarLayout, saveSidebarLayout, orderedAccounts, saveDnd, saveSelected, setAccountProxy, setIdlePolicy, reorderAccounts, setMuted, setBlurMedia, setBlurPart, setKeepDeleted, setExtensions, setServiceEnabled, setSignIn, setZoom, type Account, type SplitState } from './accounts'
 import { logOut, removeAccount } from './accountops'
 import { overlay } from './composite'
 import { cacheFavicon, readIcon, type Fetcher } from './favicon'
@@ -13,17 +14,28 @@ import { presetFor, CHROME_UA } from './presets'
 import { redirectAllowed, route } from './links'
 import { candidatesFor, homesOf, pickTarget, siblingsFor } from './servicelinks'
 import { acceptPopupRequest, createPopups, openTarget } from './popups'
-import { blockedLine, isGesture, loadBlocking, popupBlocked, saveBlocking, type BlockingSettings } from './blocking'
+import { createRefuse, pickerOptions, resolvePick, shouldCheckNav, signInHostAllowed, signInTarget, signInWindow, windowsToClose } from './signin'
+import { providerForSignInUrl } from './providers'
+import { blockedLine, isGesture, isSignIn, loadBlocking, popupBlocked, saveBlocking, type BlockingSettings } from './blocking'
 import { createAdblock } from './adblock'
+import { createIdentities, identityPartition, parseListAccounts, providerOf, type CookieStore } from './identities'
 import { buildInWorker, loadEngineBytes, PRELOAD_PATH } from './adengine'
 import { createBlockState, shieldMenuItems } from './blockstate'
 import { createDispatcher } from './webrequest'
+import { ElectronChromeExtensions } from 'electron-chrome-extensions'
+import { downloadExtension } from 'electron-chrome-web-store'
+import { actionClick, checkExtensionUpdates, createExtensionFetcher, extensionsDir, listInstalled, loadUpdateTimes, parseExtensionId, parseToggle, readManifest, safeExternalUrl, saveUpdateTimes, toggled, mergeSharerExtensions, toggleHost, wantedForPartition, loadWhenWanted, type ExtensionUpdate } from './extensions'
+import { appendEvent, LOGIN_COOKIES, lostLogins } from './events'
+import { parseWaPage, readDirSafe, storeHasData, waStorePath, whatsappLoggedIn, WA_PAGE_SCRIPT, type WaPage } from './whatsapp'
+import { writeAtomic } from './atomic'
+import { normalizeSchedule, type LockSchedule } from './schedule'
 import { parseUnread, totalUnread } from './unread'
 import { createTray } from './tray'
-import { decideNotification } from './notify'
+import { decideNotification, quietOutsideWorkHours } from './notify'
 import { permissionAllowed } from './permissions'
 import { createHibernator, launchAsleep, limitMinutes } from './hibernate'
 import { createLock, isLockShortcut } from './lock'
+import { createQuitFlush } from './quitflush'
 import { createGuardedIpc } from './guard'
 import { wireTriggers } from './triggers'
 import { resetData, RESET_WORD } from './reset'
@@ -33,12 +45,18 @@ import { checkForUpdate, realRun, type UpdateInfo } from './updater'
 import { version } from '../../package.json'
 import { buildContextMenu, rowMenuItems } from './contextmenu'
 import { doneNotice, loadDownloads, saveDownloads, uniquePath } from './downloads'
-import { nextZoom, switchTarget, zoomKey, type KeyInput } from './shortcuts'
+import { isHelpShortcut, isSwitcherShortcut, nextZoom, switchTarget, zoomKey, type KeyInput } from './shortcuts'
 import { sidebarOrder } from './services'
 import { PARTS, partsOn, type Part } from '../preload/blur'
-import { onPartition, partitionKey, partitionOf } from './sharing'
+import { handOverHost, isPartitionHost, onPartition, partitionHost, partitionKey, partitionOf } from './sharing'
+import { credentialForAccount, proxyAccountFor, effectiveProxy, parseProxy, proxyLabel, proxyMenu, proxyRules, sameProxy, proxyHostOf } from './proxy'
 import { secondLaunch } from './singleinstance'
-import { isSidebarShortcut, panelBounds as layoutBounds } from './layout'
+import { clampSide, clampSplit, isSidebarShortcut, panelBounds as layoutBounds, splitBounds } from './layout'
+import { applyPendingRestore } from './backup'
+import { backupFileName } from './backuprules'
+import { runBackupWorker } from './backupengine'
+import { addInbox, inboxItem, markAllRead, markRead, unreadCount, type InboxItem } from './inbox'
+import { loadInbox, saveInbox } from './inboxstore'
 
 // Both must run before `ready`. setName first: it resets the default userData path, which setPath then overrides,
 // so sessions and partitions still land in the chosen dir. The name is what notifications and the tray show.
@@ -54,12 +72,28 @@ if (!app.requestSingleInstanceLock()) {
   process.exit(0)
 }
 
+// A restore staged before the last quit (D61) is applied now, before the lock, any session or any window exists.
+// The encrypted backup is unpacked into a pending file at confirm time, so no password is stored across restarts.
+let restoredExtensions: string[] = []
+try {
+  const restored = applyPendingRestore(dir)
+  if (restored) {
+    restoredExtensions = restored.extensions
+    appendEvent(dir, `restored backup (${restored.accounts} accounts, ${restored.extensions.length} extensions${restored.includeLogins ? ', with logins' : ''})`)
+  }
+} catch (err) {
+  appendEvent(dir, `restore failed ${String((err as Error)?.message ?? err)}`)
+}
+
 // Content panel inside the renderer layout (D26 compact): numbers in layout.ts, shared with Sidebar.vue.
 // Sidebar rail state (D24), loaded from settings in createWindow.
 let sidebarCollapsed = false
+// Drag width and fully hidden sidebar (D52).
+let sidebarWidth = 232
+let sidebarHidden = false
 function panelBounds(win: BrowserWindow) {
   const [w, h] = win.getContentSize()
-  return layoutBounds(w, h, sidebarCollapsed)
+  return layoutBounds(w, h, sidebarCollapsed, sidebarWidth, sidebarHidden)
 }
 // The account page's corners match the rounded inset panel (10px in tokens.css).
 const VIEW_RADIUS = 10
@@ -77,6 +111,13 @@ const devTools = process.env.GUISEDESK_DEV === '1'
 
 const views = new Map<string, WebContentsView>()
 let attached: WebContentsView | undefined
+// Split view (D62): the selected account stays `attached`; `second` is the side-by-side account.
+let second: WebContentsView | undefined
+let splitB: string | undefined
+let splitRatio = 0.5
+// The service view that last had focus: zoom keys act on it while split is on, otherwise on the selected one.
+let focusedId: string | undefined
+let onSplitChange: () => void = () => {}
 // While a dialog is open the service view is detached (it would draw over the dialog).
 let dialogOpen = false
 // Unread count per account id, from page titles. GUISEDESK_FAKE_COUNTS="id=3,id2=12" (dev only) pins them instead.
@@ -86,6 +127,9 @@ let onCounts: () => void = () => {}
 let quitting = false
 // Global Do Not Disturb (D19), loaded from settings in createWindow.
 let dnd = false
+// Quiet outside work hours (D58): notifications are dropped outside the lock schedule's days/hours. Separate from dnd.
+let quietWork = false
+let quietSchedule: LockSchedule = normalizeSchedule(undefined)
 // Services switched off in Settings (D6): hidden from the sidebar, no notifications, sessions kept.
 let disabled = new Set<string>()
 // Which account a service view's webContents belongs to, for notification IPC.
@@ -103,7 +147,14 @@ let toggleSidebar: () => void = () => {}
 let zoomKeyDown: (i: KeyInput) => boolean = () => false
 // Ctrl+1..9 / Ctrl+Tab (D33): true when the key switched the account.
 let switchKeyDown: (i: KeyInput) => boolean = () => false
+// Ctrl+K (D59): ask the renderer to open the quick switcher over everything, service views included.
+let openSwitcher: () => void = () => {}
+// F1 (D60): ask the renderer to show the shortcut cheat sheet.
+let openHelp: () => void = () => {}
 const live = new Set<Notification>() // keep references so click handlers survive GC
+// Notifications inbox (D64): kept in memory and inbox.json; muted items stay but are not counted.
+let inbox: InboxItem[] = []
+let onInbox: () => void = () => {}
 
 /** One request to the site for its favicon (Custom URL accounts only, once per host). */
 const fetchSite: Fetcher = async (url) => {
@@ -119,6 +170,26 @@ const popups = createPopups<BrowserWindow>((w) => {
 })
 
 // An external link (D40): set in createWindow, which owns the account list and the window. Default: the browser.
+// Sign-in pop-up of an unlinked account (D67): opened hidden and held until the picker is answered.
+interface HeldSignIn {
+  url: string
+  provider: string
+  hostId: string
+}
+const holdNext = new WeakMap<Electron.WebContents, HeldSignIn>()
+let askSignIn: (w: BrowserWindow, a: Account, held: HeldSignIn) => void = () => {}
+/** window.open of a sign-in url: the locked-down window; hidden while the picker is open when the account has no link yet. */
+function signInOpen(wc: Electron.WebContents, a: Account, url: string) {
+  const provider = providerForSignInUrl(url)
+  if (provider && isUnlocked()) {
+    const t = signInTarget(loadAccounts(dir), a.id, provider)
+    if (t.action === 'picker') {
+      holdNext.set(wc, { url, provider, hostId: t.hostId })
+      return signInWindow(partitionOf(a), true)
+    }
+  }
+  return signInWindow(partitionOf(a))
+}
 let openOut: (url: string) => void = (url) => void shell.openExternal(url)
 // Open in another account (D46): set in createWindow too. siblingsOf lists the other-partition accounts of the service.
 let siblingsOf: (a: Account) => Account[] = () => []
@@ -168,6 +239,23 @@ const dispatcherFor = (ses: Electron.Session) => {
   return d
 }
 const blockSessions = new Set<Electron.Session>()
+// Sign-in identities (D64): a provider login in its own store, mirrored only to the accounts linked to it.
+let identityEvent: (e: { type: string; identityId?: string }) => void = () => {}
+const identities = createIdentities({
+  dir,
+  cookies: (partition) => session.fromPartition(partition).cookies as unknown as CookieStore,
+  accounts: () => loadAccounts(dir),
+  saveLink: (id, provider, identityId) => void setSignIn(dir, id, provider, identityId),
+  destroy: async (partition) => {
+    const ses = session.fromPartition(partition)
+    await ses.clearStorageData().catch(() => {})
+    await ses.clearCache().catch(() => {})
+    rmSync(join(dir, 'Partitions', partition.replace(/^persist:/, '')), { recursive: true, force: true })
+  },
+  exists: (partition) => existsSync(join(dir, 'Partitions', partition.replace(/^persist:/, ''))),
+  emit: (e) => identityEvent(e),
+  log: (l) => console.warn('[guisedesk] ' + l)
+})
 function hookBlocking(ses: Electron.Session): void {
   blockSessions.add(ses)
   void adblock.setSession(ses, dispatcherFor(ses), blocking.ads)
@@ -248,8 +336,10 @@ function openPopup(a: Account, url: string): void {
   const go = hookNav(wc, a)
   trackGestures(wc, a.id, false)
   hookBlocking(wc.session)
+  hookSignInWindows(wc, a)
   wc.setWindowOpenHandler(({ url: u, disposition }) => {
     if (blockedPopup(wc, a.id, u, disposition)) return { action: 'deny' }
+    if (isSignIn(u)) return signInOpen(wc, a, u)
     const r = route(u, a)
     if (r.action === 'in-app') wc.loadURL(r.url)
     else go(u)
@@ -263,6 +353,18 @@ function openPopup(a: Account, url: string): void {
     hib.touch(a.id)
     touchIdle()
     if (input.type !== 'keyDown') return
+    // Ctrl+K (D59) opens the quick switcher in the main window.
+    if (isSwitcherShortcut(input) && isUnlocked()) {
+      e.preventDefault()
+      openSwitcher()
+      return
+    }
+    // F1 (D60) shows the shortcut cheat sheet.
+    if (isHelpShortcut(input) && isUnlocked()) {
+      e.preventDefault()
+      openHelp()
+      return
+    }
     // Ctrl+L locks from a popup too; locking closes every popup (D37).
     if (isLockShortcut(input)) {
       e.preventDefault()
@@ -276,7 +378,52 @@ function openPopup(a: Account, url: string): void {
   })
   popups.add(a.id, w)
   w.on('closed', () => popups.forget(w))
-  void wc.loadURL(url)
+  // A popup follows its account's session proxy too (D63).
+  void configureProxy(wc.session, proxyFor(a)).then(() => {
+    if (!wc.isDestroyed()) wc.loadURL(url)
+  })
+}
+
+/**
+ * Sign-in pop-up (Google, Apple, Microsoft, Facebook "Continue with ..."): a real child window, so the page keeps
+ * window.opener and gets the login result back. In the browser the result never reaches the service view.
+ */
+function hookSignInWindows(wc: Electron.WebContents, a: Account): void {
+  wc.on('did-create-window', (w) => {
+    w.removeMenu()
+    const cw = w.webContents
+    cw.setUserAgent(presetFor(a.serviceId)?.userAgent ?? CHROME_UA)
+    // Links the sign-in page opens itself (help, privacy) go to the browser.
+    cw.setWindowOpenHandler(({ url }) => {
+      if (/^https?:\/\//i.test(url)) openOut(url)
+      return { action: 'deny' }
+    })
+    // Only sign-in providers and the opener's own service; anything else goes to the browser and the pop-up closes.
+    const refuse = createRefuse(openOut, () => {
+      if (!w.isDestroyed()) w.close()
+    })
+    const guard = (e: { url: string; preventDefault: () => void; isMainFrame?: boolean }): void => {
+      if (signInHostAllowed(e.url, a, e.isMainFrame ?? true)) return
+      e.preventDefault()
+      refuse(e.url)
+    }
+    cw.on('will-navigate', guard)
+    cw.on('will-redirect', guard)
+    cw.on('did-start-navigation', (d) => {
+      if (shouldCheckNav(d) && !signInHostAllowed(d.url, a, true)) refuse(d.url)
+    })
+    cw.on('before-input-event', (e, input) => {
+      if (input.type === 'keyDown' && input.key === 'Escape') {
+        e.preventDefault()
+        w.close()
+      }
+    })
+    popups.add(a.id, w)
+    w.on('closed', () => popups.forget(w))
+    const held = holdNext.get(wc)
+    holdNext.delete(wc)
+    if (held) askSignIn(w, a, held)
+  })
 }
 
 /** Where a window.open from a service view goes (D8, D37): popup, same view, the browser, or nowhere. */
@@ -293,18 +440,37 @@ function hookLinks(v: WebContentsView, a: Account): void {
   const wc = v.webContents
   hookNav(wc, a)
   trackGestures(wc, a.id, true)
+  hookSignInWindows(wc, a)
   wc.setWindowOpenHandler(({ url, disposition }) => {
     if (blockedPopup(wc, a.id, url, disposition)) return { action: 'deny' }
+    if (isSignIn(url)) return signInOpen(wc, a, url)
     openFromView(wc, a, url, disposition)
     return { action: 'deny' }
+  })
+  // Split view (D62): zoom keys act on the page that was clicked into.
+  wc.on('focus', () => {
+    focusedId = a.id
   })
   wc.on('before-input-event', (e, input) => {
     hib.touch(a.id)
     touchIdle()
+    focusedId = a.id
     // Ctrl+B toggles the sidebar, but never while locked (the view is off the window then anyway).
     if (isSidebarShortcut(input) && isUnlocked()) {
       e.preventDefault()
       toggleSidebar()
+      return
+    }
+    // Ctrl+K (D59): the page never sees it; the renderer opens the quick switcher and detaches this view.
+    if (isSwitcherShortcut(input) && isUnlocked()) {
+      e.preventDefault()
+      openSwitcher()
+      return
+    }
+    // F1 (D60): the shortcut cheat sheet, over the detached view.
+    if (isHelpShortcut(input) && isUnlocked()) {
+      e.preventDefault()
+      openHelp()
       return
     }
     if (zoomKeyDown(input) || switchKeyDown(input)) {
@@ -365,6 +531,186 @@ function hookContextMenu(wc: Electron.WebContents): void {
 /** Downloads (D31): hooked once per account session (a session is shared by a rebuilt view). */
 const hookedSessions = new WeakSet<object>()
 let onDownloadDone: (ok: boolean, file: string) => void = () => {}
+
+// Chrome extensions per account (D49): electron-chrome-extensions once per session (chrome.tabs/windows APIs),
+// then installExtension downloads from the Chrome Web Store into <data>/extensions and loads it into that session.
+const extSessions = new WeakMap<Electron.Session, ElectronChromeExtensions>()
+// Sessions that have an extension API: an update reloads the extension in each of them (D56).
+const extSessionSet = new Set<Electron.Session>()
+const extErrors = new Map<string, string>()
+const extTabs = new WeakSet<Electron.WebContents>()
+// One shared download per extension (concurrent installs collided on the same folder: ENOTEMPTY).
+const fetchExtension = createExtensionFetcher(extensionsDir(dir), downloadExtension)
+// One load per session and extension at a time.
+const extLoading = new WeakMap<Electron.Session, Map<string, Promise<unknown>>>()
+let onExtChange: () => void = () => {}
+/** Extension-requested urls: http(s) only reach the browser; anything else is dropped and logged. */
+function extOpen(raw: unknown): void {
+  if (!raw) return
+  const u = safeExternalUrl(raw)
+  if (u) void shell.openExternal(u)
+  else {
+    console.error('[guisedesk] extension url dropped (not http/https)')
+    appendEvent(dir, 'extension url dropped (not http/https)')
+  }
+}
+function extApiFor(ses: Electron.Session): ElectronChromeExtensions {
+  let x = extSessions.get(ses)
+  if (!x) {
+    x = new ElectronChromeExtensions({
+      session: ses,
+      // An extension asking for a tab or window (changelog, checkout) opens in the browser; GuiseDesk has no tabs.
+      createTab: async (d) => {
+        extOpen(d.url)
+        throw new Error('tabs are not supported')
+      },
+      createWindow: async (d) => {
+        const u = Array.isArray(d.url) ? d.url[0] : d.url
+        extOpen(u)
+        throw new Error('windows are not supported')
+      }
+    })
+    extSessions.set(ses, x)
+    extSessionSet.add(ses)
+  }
+  return x
+}
+const installedIds = () => listInstalled(extensionsDir(dir)).map((x) => x.id)
+/** Loads the account's turned-on extensions into its session (downloads on first use); unloads the ones turned off. */
+async function applyExtensions(a: Account, wc: Electron.WebContents, win?: Electron.BaseWindow): Promise<boolean> {
+  const want = wantedForPartition(a, loadAccounts(dir), installedIds())
+  const ses = wc.session
+  const sx = ses.extensions
+  if (!want.length && !sx.getAllExtensions().length) return false
+  const api = extApiFor(ses)
+  if (win && !extTabs.has(wc)) { api.addTab(wc, win); extTabs.add(wc) }
+  let changed = false
+  for (const e of sx.getAllExtensions()) if (!want.includes(e.id)) { sx.removeExtension(e.id); changed = true }
+  for (const id of want) {
+    if (sx.getExtension(id)) continue
+    // Removed (or being removed) since `want` was worked out: never fetch it again.
+    if (fetchExtension.removing.has(id) || !installedIds().includes(id)) continue
+    try {
+      let loads = extLoading.get(ses)
+      if (!loads) extLoading.set(ses, (loads = new Map()))
+      let p = loads.get(id)
+      if (!p) {
+        p = fetchExtension(id).then((path) => loadWhenWanted(path, { has: () => !!sx.getExtension(id), removing: () => fetchExtension.removing.has(id), installed: () => installedIds().includes(id), load: (p) => sx.loadExtension(p, { allowFileAccess: false }) })).finally(() => loads!.delete(id))
+        loads.set(id, p)
+      }
+      await p
+      extErrors.delete(a.id)
+      changed = true
+    } catch (err) {
+      console.error('[guisedesk] extension load failed', id, err)
+      extErrors.set(a.id, String((err as Error)?.message ?? err))
+    }
+  }
+  onExtChange()
+  return changed
+}
+
+const day = () => new Date().toISOString().slice(0, 10)
+export interface ExtensionUpdateResult {
+  checked: number
+  updated: { id: string; version: string }[]
+}
+/**
+ * Auto-update (D56): asks the Chrome Web Store for each installed extension's newest version, downloads the newer
+ * ones through the shared fetcher, reloads them in every session that has them on, then drops the old folder. One
+ * run at a time: the weekly timer and the Settings button share it.
+ */
+async function runExtensionUpdates(): Promise<ExtensionUpdateResult> {
+  const installed = listInstalled(extensionsDir(dir))
+  let found: ExtensionUpdate[] = []
+  try {
+    found = await checkExtensionUpdates({
+      installed,
+      chromeVersion: process.versions.chrome,
+      fetchText: async (url) => {
+        const r = await fetch(url, { signal: AbortSignal.timeout(15_000) })
+        if (!r.ok) throw new Error(`HTTP ${r.status}`)
+        return r.text()
+      }
+    })
+  } catch (err) {
+    appendEvent(dir, `extension update check failed ${String((err as Error)?.message ?? err)}`)
+    return { checked: installed.length, updated: [] }
+  }
+  const done: ExtensionUpdate[] = []
+  for (const u of found) {
+    const old = installed.find((x) => x.id === u.id)
+    try {
+      const path = await fetchExtension(u.id, true)
+      for (const ses of extSessionSet) {
+        const sx = ses.extensions
+        if (!sx.getExtension(u.id)) continue
+        try {
+          sx.removeExtension(u.id)
+          await sx.loadExtension(path, { allowFileAccess: false })
+        } catch (err) {
+          console.error('[guisedesk] extension reload failed', u.id, err)
+        }
+      }
+      // The new copy is loaded everywhere that wanted it: the old version folder can go.
+      if (old && old.path !== path) rmSync(old.path, { recursive: true, force: true })
+      done.push(u)
+      appendEvent(dir, `extension updated ${u.id} ${u.current} -> ${u.version}`)
+    } catch (err) {
+      console.error('[guisedesk] extension update failed', u.id, err)
+      appendEvent(dir, `extension update failed ${u.id} ${String((err as Error)?.message ?? err)}`)
+    }
+  }
+  if (done.length) {
+    const times = loadUpdateTimes(dir)
+    for (const u of done) times[u.id] = day()
+    saveUpdateTimes(dir, times)
+    onExtChange()
+  }
+  return { checked: installed.length, updated: done.map(({ id, version }) => ({ id, version })) }
+}
+let extUpdateJob: Promise<ExtensionUpdateResult> | undefined
+function updateExtensions(): Promise<ExtensionUpdateResult> {
+  if (!extUpdateJob) extUpdateJob = runExtensionUpdates().finally(() => { extUpdateJob = undefined })
+  return extUpdateJob
+}
+
+interface ExtensionClickApi {
+  api?: { browserAction?: { activateClick(d: object): void } }
+  ctx?: {
+    store?: { getTabById(id: number): unknown; tabDetailsCache?: Map<number, unknown> }
+    router?: { sendEvent?(extensionId: string, eventName: string, ...args: unknown[]): void }
+  }
+}
+/**
+ * The toolbar click on an extension (D54): open action.default_popup when the manifest has one, else dispatch the
+ * click event. MV3 chrome.action.onClicked and MV2 chrome.browserAction.onClicked are both delivered by
+ * electron-chrome-extensions under `browserAction.onClicked`; WA Web Plus only reacts to that click event.
+ */
+function activateExtension(wc: Electron.WebContents, extId: string, win: BrowserWindow): void {
+  const api = extSessions.get(wc.session) as unknown as ExtensionClickApi | undefined
+  const [w] = win.getSize()
+  const anchorRect = { x: w - 360, y: 56, width: 32, height: 32 }
+  const installed = listInstalled(extensionsDir(dir)).find((x) => x.id === extId)
+  const target = actionClick(installed ? readManifest(installed.path) : {})
+  try {
+    if (target.kind === 'popup') {
+      api?.api?.browserAction?.activateClick({ eventType: 'click', extensionId: extId, tabId: wc.id, anchorRect })
+      return
+    }
+    const ctx = api?.ctx
+    const tab = ctx?.store?.getTabById?.(wc.id)
+    const details = tab ? ctx?.store?.tabDetailsCache?.get(wc.id) : undefined
+    if (ctx?.router?.sendEvent) {
+      ctx.router.sendEvent(extId, 'browserAction.onClicked', details)
+      return
+    }
+    // Fallback for another library layout: activateClick also dispatches the click when there is no popup.
+    api?.api?.browserAction?.activateClick({ eventType: 'click', extensionId: extId, tabId: wc.id, anchorRect })
+  } catch (err) {
+    console.error('[guisedesk] extension click failed', extId, err)
+  }
+}
 function hookDownloads(ses: Electron.Session): void {
   if (hookedSessions.has(ses)) return
   hookedSessions.add(ses)
@@ -380,6 +726,35 @@ function hookDownloads(ses: Electron.Session): void {
     })
   })
 }
+
+/** The proxy address for an account's partition (D63); a shared login follows its host. */
+const proxyFor = (a: Account): string | undefined => effectiveProxy(a, loadAccounts(dir))
+
+/** Puts a session's proxy in place before its first load; the direct mode clears a proxy removed in the sheet. */
+async function configureProxy(ses: Electron.Session, raw: string | undefined): Promise<void> {
+  const p = raw ? parseProxy(raw) : undefined
+  try {
+    if (p && p.ok) await ses.setProxy({ proxyRules: proxyRules(p.value) })
+    else await ses.setProxy({ mode: 'direct' })
+  } catch (err) {
+    appendEvent(dir, `proxy setup failed ${String((err as Error)?.message ?? err)}`)
+  }
+}
+
+// Proxy sign-in (D63): setProxy carries no credentials. Chromium reports the proxy host and port through the login
+// event; main answers with the sign-in saved for that endpoint. The password is only ever read and handed over, never logged.
+app.on('login', (event, wc, _details, authInfo, callback) => {
+  if (!authInfo?.isProxy || !isUnlocked()) return
+  // The requesting view's account decides whose credentials apply; a challenge from an unknown view gets none.
+  const who = wc
+    ? proxyAccountFor(wc.id, wc.session, owner, [...views].filter(([, v]) => !v.webContents.isDestroyed()).map(([id, v]) => ({ id, session: v.webContents.session })))
+    : undefined
+  const cred = who ? credentialForAccount(loadAccounts(dir), loadProxyAuth(dir), who, authInfo.host, authInfo.port) : undefined
+  if (!cred) return
+  event.preventDefault()
+  callback(cred.username, cred.password)
+  appendEvent(dir, `proxy sign-in used ${authInfo.host}:${authInfo.port}`)
+})
 
 function viewFor(a: Account): WebContentsView {
   let v = views.get(a.id)
@@ -398,6 +773,7 @@ function viewFor(a: Account): WebContentsView {
     const ses = v.webContents.session
     hookDownloads(ses)
     hookBlocking(ses)
+    identities.attach(partitionOf(a))
     ses.setPermissionRequestHandler((_wc, permission, cb) => cb(permissionAllowed(permission)))
     ses.setPermissionCheckHandler((_wc, permission) => permissionAllowed(permission))
     const preset = presetFor(a.serviceId)
@@ -408,7 +784,18 @@ function viewFor(a: Account): WebContentsView {
     // Saved zoom (D32): applied now and again after each load (a new origin starts at 100%).
     v.webContents.setZoomLevel(a.zoom ?? 0)
     v.webContents.on('dom-ready', () => v!.webContents.setZoomLevel(owner.get(v!.webContents.id)?.zoom ?? 0))
-    v.webContents.loadURL(preset?.startUrl ?? a.custom?.url ?? 'about:blank')
+    // Extensions (D49) must be loaded before the page so their content scripts run on it.
+    const wc = v.webContents
+    // WhatsApp keeps its login in IndexedDB, so the cookie check cannot see it (D50). Once the page is up, look for
+    // the QR screen versus the chat panel and record whether the login survived.
+    if (a.serviceId === 'whatsapp') wc.once('did-finish-load', () => scheduleLoginCheck(2500))
+    const start = preset?.startUrl ?? a.custom?.url ?? 'about:blank'
+    // The proxy (D63) is in place before anything loads; a shared login uses its host's proxy.
+    void configureProxy(ses, proxyFor(a)).then(() => {
+      if (wc.isDestroyed()) return
+      if (wantedForPartition(a, loadAccounts(dir), installedIds()).length) void applyExtensions(a, wc, mainWin).finally(() => !wc.isDestroyed() && wc.loadURL(start))
+      else wc.loadURL(start)
+    })
     views.set(a.id, v)
   }
   return v
@@ -416,17 +803,30 @@ function viewFor(a: Account): WebContentsView {
 
 /** Page notification (D4): decide, then show a native one; click shows the window and selects the account. */
 function notify(win: BrowserWindow, a: Account, p: { title?: string; body?: string; icon?: string }, onClick: () => void): void {
-  const d = decideNotification(
-    {
-      accountId: a.id,
-      serviceName: presetFor(a.serviceId)?.name ?? a.custom?.name ?? a.serviceId,
-      label: a.label,
-      title: String(p.title ?? '').slice(0, 200),
-      body: String(p.body ?? '').slice(0, 1000),
-      icon: p.icon
-    },
-    { muted: a.muted, dnd, asleep: hib.isAsleep(a.id), locked: !isUnlocked(), disabled: disabled.has(a.serviceId) }
-  )
+  const event = {
+    accountId: a.id,
+    serviceName: presetFor(a.serviceId)?.name ?? a.custom?.name ?? a.serviceId,
+    label: a.label,
+    title: String(p.title ?? '').slice(0, 200),
+    body: String(p.body ?? '').slice(0, 1000),
+    icon: p.icon
+  }
+  const locked = !isUnlocked()
+  const d = decideNotification(event, {
+    muted: a.muted,
+    dnd,
+    quiet: quietOutsideWorkHours(quietWork, quietSchedule, new Date()),
+    asleep: hib.isAsleep(a.id),
+    locked,
+    disabled: disabled.has(a.serviceId)
+  })
+  // Every notification is kept in the inbox, even when the native one is dropped (muted, DND, asleep).
+  // While locked only the account id and a generic title are stored; the sender and the body never reach disk.
+  if (!disabled.has(a.serviceId)) {
+    inbox = addInbox(inbox, inboxItem(event, { id: randomUUID(), time: Date.now(), locked }))
+    saveInbox(dir, inbox)
+    onInbox()
+  }
   if (d.action === 'drop' || !Notification.isSupported()) return
   // Linux has no subtitle: the service line goes under the body (frame 7).
   const n = new Notification({ title: d.title, body: [d.body, d.subtitle].filter(Boolean).join('\n') })
@@ -439,15 +839,40 @@ function notify(win: BrowserWindow, a: Account, p: { title?: string; body?: stri
 /** Puts the selected view in the panel. A view rebuilt from sleep is attached only once its page has loaded; the asleep panel covers the gap. */
 function attach(win: BrowserWindow, v: WebContentsView): void {
   if (win.isDestroyed() || dialogOpen || !isUnlocked() || attached !== v || (attachedId && sleepState[attachedId]?.waking)) return
-  win.contentView.addChildView(v)
-  v.setBounds(panelBounds(win))
+  if (!win.contentView.children.includes(v)) win.contentView.addChildView(v)
+  if (second && !win.contentView.children.includes(second)) win.contentView.addChildView(second)
+  layoutViews(win)
 }
 
 function detach(win: BrowserWindow, v: WebContentsView): void {
   if (!win.isDestroyed() && win.contentView.children.includes(v)) win.contentView.removeChildView(v)
 }
 
+/** Resizes the attached view, and the second one when split is on (D62). */
+function layoutViews(win: BrowserWindow): void {
+  if (win.isDestroyed() || !attached) return
+  const b = panelBounds(win)
+  if (second) {
+    const { left, right } = splitBounds(b, splitRatio)
+    attached.setBounds(left)
+    second.setBounds(right)
+  } else attached.setBounds(b)
+}
+
+/** Ends split view: detaches the second page, clears the saved setting unless asked to keep it. */
+function endSplit(save = true): void {
+  if (!second && !splitB) return
+  if (second && mainWin) detach(mainWin, second)
+  second = undefined
+  splitB = undefined
+  focusedId = undefined
+  if (save) saveSplit(dir, undefined)
+  if (mainWin && attached) layoutViews(mainWin)
+  onSplitChange()
+}
+
 function show(win: BrowserWindow, a: Account, push: () => void): void {
+  endSplit()
   if (attached) detach(win, attached)
   hib.touch(a.id)
   const wasAsleep = hib.isAsleep(a.id)
@@ -458,6 +883,7 @@ function show(win: BrowserWindow, a: Account, push: () => void): void {
   const v = viewFor(a)
   attached = v
   attachedId = a.id
+  focusedId = a.id
   if (wasAsleep) {
     const done = () => {
       if (!sleepState[a.id]?.waking) return
@@ -475,6 +901,7 @@ function show(win: BrowserWindow, a: Account, push: () => void): void {
 
 function sleepAccount(a: Account, minutes = limitMinutes(a) ?? 0): void {
   popups.closeFor(a.id)
+  if (a.id === splitB) endSplit()
   const v = views.get(a.id)
   if (v) {
     owner.delete(v.webContents.id)
@@ -488,10 +915,13 @@ function setDialog(win: BrowserWindow, open: boolean): void {
   if (open === dialogOpen) return
   dialogOpen = open
   if (!attached) return
-  if (open) detach(win, attached)
-  else attach(win, attached)
+  if (open) {
+    detach(win, attached)
+    if (second) detach(win, second)
+  } else attach(win, attached)
 }
 
+let mainWin: BrowserWindow | undefined
 function createWindow(): BrowserWindow {
   const win = new BrowserWindow({
     width: 1240,
@@ -511,6 +941,7 @@ function createWindow(): BrowserWindow {
       devTools
     }
   })
+  mainWin = win
   // Dev-only: GUISEDESK_SHOT_DIALOG=add opens the Add account dialog, =reset the reset confirm screen, for the screenshot.
   // =settings opens Settings with the sheet of account GUISEDESK_SHOT_SHEET.
   const dialogQuery =
@@ -524,6 +955,16 @@ function createWindow(): BrowserWindow {
     win.show()
     win.focus()
   }
+  // Ctrl+K (D59) from the window or a service view: raise the window and let the renderer open the dialog.
+  openSwitcher = () => {
+    showWindow()
+    if (!win.isDestroyed() && isUnlocked()) win.webContents.send('ui:switcher')
+  }
+  // F1 (D60): raise the window and let the renderer show the shortcut cheat sheet.
+  openHelp = () => {
+    showWindow()
+    if (!win.isDestroyed() && isUnlocked()) win.webContents.send('ui:help')
+  }
   // A second launch: raise this window (lock state unchanged) unless it was a --hidden login start.
   app.on('second-instance', (_e, argv) => {
     if (secondLaunch(argv) === 'ignore') return
@@ -531,6 +972,8 @@ function createWindow(): BrowserWindow {
     showWindow()
   })
   dnd = loadDnd(dir)
+  quietWork = loadQuietWorkHours(dir)
+  quietSchedule = loadSchedule(dir)
   // Tray Settings: raise the window, and open the screen only when unlocked (the renderer ignores it otherwise too).
   const openSettings = () => {
     showWindow()
@@ -555,26 +998,112 @@ function createWindow(): BrowserWindow {
     if (c === sidebarCollapsed) return
     sidebarCollapsed = c
     saveSidebarCollapsed(dir, c)
-    attached?.setBounds(panelBounds(win))
+    layoutViews(win)
     if (!win.isDestroyed()) win.webContents.send('sidebar:changed', c)
   }
-  toggleSidebar = () => setSidebar(!sidebarCollapsed)
+  const sideLayout = loadSidebarLayout(dir)
+  sidebarWidth = clampSide(sideLayout.width)
+  sidebarHidden = sideLayout.hidden
+  const pushLayout = () => {
+    layoutViews(win)
+    if (!win.isDestroyed()) win.webContents.send('sidebar:layout', { collapsed: sidebarCollapsed, hidden: sidebarHidden, width: sidebarWidth })
+  }
+  // Ctrl+B: a hidden sidebar comes back first; otherwise it switches between full and rail.
+  toggleSidebar = () => {
+    if (sidebarHidden) {
+      sidebarHidden = false
+      saveSidebarLayout(dir, { width: sidebarWidth, hidden: false })
+      pushLayout()
+    } else setSidebar(!sidebarCollapsed)
+  }
+  // A sharer's own extension list moves into its host once (the host owns the partition's set, 08).
+  const merged = mergeSharerExtensions(loadAccounts(dir))
+  for (const id of merged.changed) setExtensions(dir, id, merged.accounts.find((x) => x.id === id)?.extensions ?? [])
   let accounts = orderedAccounts(loadAccounts(dir))
+  inbox = loadInbox(dir)
   const enabled = () => accounts.filter((a) => !disabled.has(a.serviceId))
   let selectedId = loadSelected(dir)
   if (!enabled().some((a) => a.id === selectedId)) selectedId = enabled()[0]?.id
+  // Split view saved in settings.json (D62) comes back when both accounts still exist and the main one is selected.
+  const savedSplit = loadSplit(dir)
+  const restorableSplit =
+    savedSplit && savedSplit.a === selectedId && savedSplit.b !== selectedId && enabled().some((a) => a.id === savedSplit.b) ? savedSplit : undefined
+  if (savedSplit && !restorableSplit) saveSplit(dir, undefined)
   // Accounts whose deleted-message keeper could not find WhatsApp's store (D47b); shown as a note in the sheet.
   const keeperDown = new Set<string>()
-  // Custom icons are cached files; the renderer gets them as data URLs.
-  const snapshot = () => ({
-    accounts: accounts.map((a) => {
-      const row = keeperDown.has(a.id) ? { ...a, keeperUnavailable: true } : a
-      return a.custom ? { ...row, custom: { ...a.custom, icon: readIcon(dir, a.custom.icon) } } : row
-    }),
-    selectedId,
-    disabledServices: [...disabled],
-    sidebarCollapsed
-  })
+  // Custom icons are cached files; the renderer gets them as data URLs. A shared login shows the host's proxy (D63).
+  const snapshot = () => {
+    const proxyAuth = loadProxyAuth(dir)
+    return {
+      accounts: accounts.map((a) => {
+        const row0 = keeperDown.has(a.id) ? { ...a, keeperUnavailable: true } : a
+        const row = extErrors.has(a.id) ? { ...row0, extError: extErrors.get(a.id) } : row0
+        const owner = proxyHostOf(a, accounts)
+        const proxy = owner?.proxy
+        const cred = proxy ? proxyAuth[owner!.id] : undefined
+        const hostAcc = partitionHost(a, accounts)
+        const row1 = { ...row, hostId: hostAcc?.id ?? a.id, isHost: !hostAcc || hostAcc.id === a.id, ...(proxy ? { proxy } : {}), ...(cred ? { proxyUser: cred.username } : {}) }
+        return a.custom ? { ...row1, custom: { ...a.custom, icon: readIcon(dir, a.custom.icon) } } : row1
+      }),
+      selectedId,
+      disabledServices: [...disabled],
+      sidebarCollapsed,
+      sidebarHidden,
+      sidebarWidth,
+      ...(splitB && attachedId ? { split: { b: splitB, ratio: splitRatio } } : {})
+    }
+  }
+  // Split view (D62): the top bar shows Close split and the renderer draws the divider from this state.
+  const splitSnapshot = () => (splitB && attachedId ? { b: splitB, ratio: splitRatio } : undefined)
+  onSplitChange = () => {
+    if (!win.isDestroyed() && isUnlocked()) win.webContents.send('split:changed', splitSnapshot())
+  }
+  const spread = (): string | undefined => (splitB && (focusedId === splitB || focusedId === attachedId) ? focusedId : attachedId)
+  /** Starts split view (D62): the picked account gets its own view and session, next to the selected one. */
+  const startSplit = (bId: string) => {
+    if (!attached || !attachedId) return
+    const a = accounts.find((x) => x.id === attachedId)
+    const b = enabled().find((x) => x.id === bId)
+    if (!a || !b || b.id === a.id || (splitB === b.id && second)) return
+    if (second) endSplit(false)
+    splitB = b.id
+    splitRatio = clampSplit(splitRatio)
+    if (hib.isAsleep(b.id)) {
+      hib.wake(b.id)
+      delete sleepState[b.id]
+    }
+    second = viewFor(b)
+    attach(win, attached)
+    saveSplit(dir, { a: a.id, b: b.id, ratio: splitRatio })
+    appendEvent(dir, `split view ${a.id} + ${b.id}`)
+    onSplitChange()
+    pushSleep()
+  }
+  const closeSplit = () => {
+    if (!splitB && !second) return
+    const was = splitB
+    endSplit(true)
+    appendEvent(dir, `split view closed${was ? ` (${was})` : ''}`)
+  }
+  /** Restores a saved split after the main account is on screen; a sleeping second account wakes first. */
+  const restoreSplit = (s: SplitState) => {
+    const b = enabled().find((x) => x.id === s.b)
+    if (!attached || !b || b.id === attachedId) {
+      saveSplit(dir, undefined)
+      return
+    }
+    splitB = b.id
+    splitRatio = clampSplit(s.ratio)
+    if (hib.isAsleep(b.id)) {
+      hib.wake(b.id)
+      delete sleepState[b.id]
+    }
+    second = viewFor(b)
+    attach(win, attached)
+    appendEvent(dir, `split view restored ${attachedId} + ${b.id}`)
+    onSplitChange()
+    pushSleep()
+  }
   // Zoom (D32): Ctrl+= / Ctrl+- / Ctrl+0 act on the shown account; saved per account, pushed to the renderer for the top bar chip.
   const changeZoom = (id: string, level: number) => {
     accounts = orderedAccounts(setZoom(dir, id, level))
@@ -587,11 +1116,20 @@ function createWindow(): BrowserWindow {
   zoomKeyDown = (input) => {
     const dirKey = zoomKey(input)
     if (!dirKey) return false
-    const a = isUnlocked() && !dialogOpen ? accounts.find((x) => x.id === attachedId) : undefined
+    const a = isUnlocked() && !dialogOpen ? accounts.find((x) => x.id === spread()) : undefined
     if (a) changeZoom(a.id, nextZoom(a.zoom ?? 0, dirKey))
     return true
   }
   const fromApp = (e: { sender: { id: number } }) => e.sender.id === win.webContents.id
+  // Inbox (D64): the renderer gets the items and the unread count (muted accounts are kept but not counted).
+  const inboxView = () => {
+    const muted = new Set(accounts.filter((a) => a.muted).map((a) => a.id))
+    return { items: inbox, unread: unreadCount(inbox, muted) }
+  }
+  const pushInbox = () => {
+    if (!win.isDestroyed() && isUnlocked()) win.webContents.send('inbox:update', inboxView())
+  }
+  onInbox = pushInbox
   ipcMain.removeHandler('lock:state')
   ipcMain.handle('lock:state', (e) => (fromApp(e) ? lock.info() : { state: 'locked' }))
   ipcMain.removeHandler('lock:setup')
@@ -602,9 +1140,47 @@ function createWindow(): BrowserWindow {
   ipcMain.on('lock:lock', (e) => fromApp(e) && lock.lock())
   // Idle (D15): the app window and service views report mouse input through the preload; keys come from before-input-event.
   // The setting is read at start; Settings changes it through applyIdle (setMinutes).
-  const triggers = wireTriggers({ lock, power: powerMonitor, now: Date.now, minutes: loadIdleMinutes(dir) })
+  const triggers = wireTriggers({ lock, power: powerMonitor, now: Date.now, minutes: loadIdleMinutes(dir), schedule: loadSchedule(dir) })
   touchIdle = triggers.touch
-  setInterval(triggers.check, 10_000).unref()
+  // Lock countdown (D57): the top bar shows the time left under the current rule, and the chip opens a native menu.
+  const lockCountdown = (): { ms: number; rule: string } | null => {
+    if (!isUnlocked()) return null
+    const ms = triggers.remainingMs()
+    const rule = triggers.rule()
+    return ms === null || !rule ? null : { ms, rule }
+  }
+  const pushCountdown = () => {
+    if (!win.isDestroyed() && isUnlocked()) win.webContents.send('lock:countdown', lockCountdown())
+  }
+  const addFifteen = () => {
+    if (!isUnlocked()) return
+    triggers.extend(15 * 60_000)
+    appendEvent(dir, 'lock extended 15 min')
+    pushCountdown()
+  }
+  let warnedDeadline = 0
+  const warnOneMinute = () => {
+    if (!Notification.isSupported()) return
+    const n = new Notification({ title: 'GuiseDesk locks in 1 minute', body: 'Click to add 15 minutes.' })
+    live.add(n)
+    n.on('click', addFifteen)
+    n.on('close', () => live.delete(n))
+    n.show()
+  }
+  setInterval(() => {
+    if (isUnlocked()) {
+      const ms = triggers.remainingMs()
+      if (ms !== null && ms > 0 && ms <= 60_000) {
+        const deadline = Date.now() + ms
+        if (deadline !== warnedDeadline) {
+          warnedDeadline = deadline
+          warnOneMinute()
+        }
+      }
+    }
+    triggers.check()
+    pushCountdown()
+  }, 10_000).unref()
   ipcMain.removeAllListeners('idle:touch')
   ipcMain.removeHandler('blur:state')
   ipcMain.handle('blur:state', (e) => blurState(owner.get(e.sender.id)))
@@ -645,7 +1221,8 @@ function createWindow(): BrowserWindow {
   gipc.handle('update:state', (e: { sender: { id: number } }) => (fromApp(e) ? update : undefined))
   gipc.handle('update:check', (e: { sender: { id: number } }) => (fromApp(e) ? runCheck() : undefined))
   gipc.handle('update:apply', (e: { sender: { id: number } }) => {
-    if (!fromApp(e) || update.state !== 'available' || !('latest' in update) || !update.latest) return false
+    // A custom build must never run update.sh: it would check out LastNyx's tag and drop the local commits (D55).
+    if (!fromApp(e) || ('custom' in update && !!update.custom) || update.state !== 'available' || !('latest' in update) || !update.latest) return false
     // update.sh is copied first: the checkout rewrites launchers/update.sh while the script runs.
     const copy = join(mkdtempSync(join(tmpdir(), 'guisedesk-update-')), 'update.sh')
     copyFileSync(join(root, 'launchers', 'update.sh'), copy)
@@ -656,7 +1233,7 @@ function createWindow(): BrowserWindow {
   })
   // Downloads (D31): finished notice respects DND; locked hides the name; a click shows the file in its folder.
   onDownloadDone = (ok, path) => {
-    if (dnd || !Notification.isSupported()) return
+    if (dnd || quietOutsideWorkHours(quietWork, quietSchedule, new Date()) || !Notification.isSupported()) return
     const d = doneNotice({ ok, file: basename(path), locked: !isUnlocked() })
     const n = new Notification({ title: d.title, body: d.body })
     live.add(n)
@@ -681,6 +1258,218 @@ function createWindow(): BrowserWindow {
     if (picked) saveDownloads(dir, { ...loadDownloads(dir), dir: picked })
     return picked
   })
+  // Backup and restore (D61): export packs in a worker and writes one encrypted file; restore is staged, then
+  // applied by the next start before any session exists.
+  const backupInput = (v: unknown) =>
+    v && typeof v === 'object' ? (v as { file?: unknown; password?: unknown; includeLogins?: unknown }) : undefined
+  gipc.handle('backup:export', async (e: { sender: { id: number } }, raw: unknown) => {
+    if (!fromApp(e)) return { error: 'Refused' }
+    const v = backupInput(raw)
+    const password = typeof v?.password === 'string' ? v.password : ''
+    if (password.length < 8) return { error: 'Use at least 8 characters.' }
+    const includeLogins = v?.includeLogins === true
+    const picked = await dialog.showSaveDialog(win, {
+      title: 'Export backup',
+      defaultPath: join(app.getPath('documents'), backupFileName(new Date())),
+      filters: [{ name: 'GuiseDesk backup', extensions: ['gdbackup'] }]
+    })
+    if (picked.canceled || !picked.filePath) return { canceled: true }
+    const file = picked.filePath.toLowerCase().endsWith('.gdbackup') ? picked.filePath : `${picked.filePath}.gdbackup`
+    try {
+      // Flush cookies and storage first, so the partition copy on disk is as fresh as the running sessions allow.
+      if (includeLogins) {
+        for (const key of new Set(accounts.map(partitionKey))) {
+          const ses = session.fromPartition(`persist:${key}`)
+          await ses.cookies.flushStore().catch(() => {})
+          ses.flushStorageData()
+        }
+      }
+      const made = await runBackupWorker({ op: 'export', dataDir: dir, includeLogins, password, version })
+      if (!made.bytes) return { error: 'The backup could not be created.' }
+      writeAtomic(file, made.bytes, undefined, 0o600)
+      appendEvent(dir, `backup exported ${basename(file)}${includeLogins ? ' with logins' : ''}`)
+      return { ok: true, file, manifest: made.manifest }
+    } catch (err) {
+      console.error('[guisedesk] backup export failed', err)
+      appendEvent(dir, `backup export failed ${String((err as Error)?.message ?? err)}`)
+      return { error: `Could not create the backup: ${String((err as Error)?.message ?? err)}` }
+    }
+  })
+  gipc.handle('backup:pick', async (e: { sender: { id: number } }) => {
+    if (!fromApp(e)) return { canceled: true }
+    const picked = await dialog.showOpenDialog(win, {
+      title: 'Restore backup',
+      properties: ['openFile'],
+      filters: [{ name: 'GuiseDesk backup', extensions: ['gdbackup'] }]
+    })
+    return picked.canceled || !picked.filePaths[0] ? { canceled: true } : { file: picked.filePaths[0] }
+  })
+  gipc.handle('backup:inspect', async (e: { sender: { id: number } }, raw: unknown) => {
+    if (!fromApp(e)) return { error: 'Refused' }
+    const v = backupInput(raw)
+    const file = typeof v?.file === 'string' ? v.file : ''
+    const password = typeof v?.password === 'string' ? v.password : ''
+    if (!file || !password) return { error: 'Choose the backup file and type its password.' }
+    try {
+      const r = await runBackupWorker({ op: 'inspect', file, password })
+      return { manifest: r.manifest }
+    } catch (err) {
+      return { error: String((err as Error)?.message ?? err) }
+    }
+  })
+  gipc.handle('backup:restore', async (e: { sender: { id: number } }, raw: unknown) => {
+    if (!fromApp(e)) return { error: 'Refused' }
+    const v = backupInput(raw)
+    const file = typeof v?.file === 'string' ? v.file : ''
+    const password = typeof v?.password === 'string' ? v.password : ''
+    if (!file || !password) return { error: 'Choose the backup file and type its password.' }
+    try {
+      const r = await runBackupWorker({ op: 'prepare', file, password, dataDir: dir })
+      if (!r.manifest) return { error: 'The backup could not be restored.' }
+      appendEvent(dir, `restore prepared (${r.manifest.accounts} accounts, ${r.manifest.extensions.length} extensions${r.manifest.includeLogins ? ', with logins' : ''}); quitting`)
+      // Give the reply time to reach the renderer; the window may show "Restoring..." for a moment.
+      setTimeout(() => app.quit(), 200)
+      return { ok: true, manifest: r.manifest }
+    } catch (err) {
+      appendEvent(dir, `restore failed ${String((err as Error)?.message ?? err)}`)
+      return { error: `Could not restore the backup: ${String((err as Error)?.message ?? err)}` }
+    }
+  })
+  // Sign-in identities (D64-D76): list, create, rename, link/unlink an account, remove. Linking changes accounts.json.
+  identityEvent = (e) => {
+    if (win.isDestroyed()) return
+    if (e.type === 'signed-out') appendEvent(dir, `sign-in account ${e.identityId} signed out`)
+    if (isUnlocked()) win.webContents.send('identities:changed', identities.list())
+  }
+  const idOk = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(v)
+  const refreshAccounts = () => {
+    accounts = orderedAccounts(loadAccounts(dir))
+  }
+  gipc.handle('identities:list', (e: { sender: { id: number } }) => (fromApp(e) ? identities.list() : undefined))
+  gipc.handle('identities:create', async (e: { sender: { id: number } }, provider: unknown) => {
+    if (!fromApp(e) || typeof provider !== 'string') return { error: 'Invalid request' }
+    try {
+      return await identities.create(provider)
+    } catch (err) {
+      return { error: String((err as Error)?.message ?? err) }
+    }
+  })
+  gipc.handle('identities:rename', (e: { sender: { id: number } }, id: unknown, label: unknown) => {
+    if (!fromApp(e) || !idOk(id) || typeof label !== 'string') return { error: 'Invalid request' }
+    try {
+      identities.setLabel(id, label)
+      return { ok: true }
+    } catch (err) {
+      return { error: String((err as Error)?.message ?? err) }
+    }
+  })
+  gipc.handle('identities:link', async (e: { sender: { id: number } }, accountId: unknown, provider: unknown, identityId: unknown) => {
+    if (!fromApp(e) || !idOk(accountId) || typeof provider !== 'string' || !(identityId === null || idOk(identityId))) return { error: 'Invalid request' }
+    try {
+      await identities.linkAccount(accountId, provider, identityId)
+      refreshAccounts()
+      return { ok: true }
+    } catch (err) {
+      return { error: String((err as Error)?.message ?? err) }
+    }
+  })
+  gipc.handle('identities:remove', async (e: { sender: { id: number } }, id: unknown) => {
+    if (!fromApp(e) || !idOk(id)) return { error: 'Invalid request' }
+    try {
+      await identities.remove(id)
+      refreshAccounts()
+      appendEvent(dir, 'sign-in account removed')
+      return { ok: true }
+    } catch (err) {
+      return { error: String((err as Error)?.message ?? err) }
+    }
+  })
+  // Sign-in picker (D67): the held pop-up waits for the renderer's answer (one at a time; a newer one replaces the older).
+  let pendingPick: { id: number; w: BrowserWindow; held: HeldSignIn } | undefined
+  let pickSeq = 0
+  askSignIn = (w, a, held) => {
+    if (pendingPick && !pendingPick.w.isDestroyed()) pendingPick.w.close()
+    const id = ++pickSeq
+    pendingPick = { id, w, held }
+    // The page closed the pop-up while the picker is open: the picker goes away. The entry stays until a newer
+    // pop-up replaces it, so an answer already on its way still saves its link.
+    w.on('closed', () => {
+      if (pendingPick?.id === id && !win.isDestroyed()) win.webContents.send('signin:pick-gone', id)
+    })
+    const accs = loadAccounts(dir)
+    showWindow()
+    win.webContents.send('signin:pick', {
+      id,
+      account: a.label,
+      provider: held.provider,
+      options: pickerOptions(accs, identities.list(), held.hostId, held.provider, (x: Account) => effectiveProxy(x, accs))
+    })
+  }
+  gipc.on('signin:picked', async (e: { sender: { id: number } }, id: unknown, choice: unknown) => {
+    const p = pendingPick
+    if (!fromApp(e) || !p || id !== p.id) return
+    pendingPick = undefined
+    const { w, held } = p
+    const out = await resolvePick(held, choice, {
+      idOk,
+      link: (h, pr, i) => identities.linkAccount(h, pr, i),
+      create: async (pr) => (await identities.create(pr)).id,
+      log: (line) => appendEvent(dir, line)
+    })
+    if (out === 'load' || out === 'none') refreshAccounts()
+    if (w.isDestroyed()) return
+    if (out === 'close' || out === 'failed') return void w.close()
+    // The pop-up started loading before the choice; load it again so it sees the login that was just copied in.
+    if (out === 'load') await w.webContents.loadURL(held.url).catch(() => {})
+    if (!w.isDestroyed()) w.show()
+  })
+  // "Sign in again" (D71): the provider's own page on the signed-out identity's store; the login seeds the group again.
+  gipc.on('identities:again', (e: { sender: { id: number } }, id: unknown) => {
+    const i = fromApp(e) && idOk(id) ? identities.list().find((x) => x.id === id) : undefined
+    const home = i ? `https://${providerOf(i.provider)?.signInHosts[0]}/` : ''
+    if (!i || !home.startsWith('https://')) return
+    const w = new BrowserWindow({
+      width: 500,
+      height: 700,
+      autoHideMenuBar: true,
+      backgroundColor: '#ffffff',
+      webPreferences: { partition: identityPartition(i.id), sandbox: true, contextIsolation: true, nodeIntegration: false, devTools }
+    })
+    w.removeMenu()
+    w.webContents.setUserAgent(CHROME_UA)
+    w.webContents.setWindowOpenHandler(({ url }) => {
+      if (/^https?:\/\//i.test(url)) openOut(url)
+      return { action: 'deny' }
+    })
+    popups.add(`idp-${i.id}`, w)
+    w.on('closed', () => popups.forget(w))
+    void w.loadURL(home)
+  })
+  // Auto label (D75): after a login in an identity's group, read the signed-in email (best effort, never fails the flow).
+  const detecting = new Set<string>()
+  const detectLabel = async (id: string) => {
+    if (detecting.has(id)) return
+    detecting.add(id)
+    try {
+      await new Promise((r) => setTimeout(r, 3000))
+      const ses = session.fromPartition(identityPartition(id))
+      const r = await ses.fetch('https://accounts.google.com/ListAccounts?gpsia=1&source=ChromiumBrowser&json=standard', { headers: { 'User-Agent': CHROME_UA } })
+      const email = parseListAccounts(await r.text())
+      if (email) identities.detected(id, email)
+    } catch {
+      // best effort
+    } finally {
+      detecting.delete(id)
+    }
+  }
+  const baseEvent = identityEvent
+  identityEvent = (e) => {
+    if (e.type === 'login') {
+      if (e.identityId) void detectLabel(e.identityId)
+      return
+    }
+    baseEvent(e)
+  }
   // Ad and pop-up blocking (D45): Settings > General. Ads apply to every open session at once; pop-ups to the next window.open.
   gipc.handle('blocking:get', (e: { sender: { id: number } }) => (fromApp(e) ? blocking : undefined))
   gipc.handle('blocking:set', async (e: { sender: { id: number } }, v: { ads?: unknown; popups?: unknown }) => {
@@ -735,14 +1524,54 @@ function createWindow(): BrowserWindow {
   // Settings > Lock, Notifications, General. All behind the guard; the idle choice reaches the running timer.
   const autostartOpts = () => ({ env: process.env, home: homedir(), appPath: appRoot(app.getAppPath(), existsSync) })
   gipc.handle('prefs:get', (e: { sender: { id: number } }) =>
-    fromApp(e) ? { idleLock: loadIdleMinutes(dir), dnd, startOnLogin: isAutostart(autostartOpts()) } : undefined
+    fromApp(e)
+      ? { idleLock: loadIdleMinutes(dir), dnd, quietWorkHours: quietWork, startOnLogin: isAutostart(autostartOpts()) }
+      : undefined
   )
+  // Lock schedule (D51): saved, then handed to the running timer.
+  gipc.handle('prefs:schedule-get', (e: { sender: { id: number } }) => (fromApp(e) ? loadSchedule(dir) : undefined))
+  gipc.handle('prefs:schedule', (e: { sender: { id: number } }, v: unknown) => {
+    if (!fromApp(e)) return undefined
+    const s = normalizeSchedule(v)
+    saveSchedule(dir, s)
+    triggers.setSchedule(s)
+    quietSchedule = s
+    appendEvent(dir, `lock schedule ${JSON.stringify(s)}`)
+    return s
+  })
+  // Lock countdown (D57): the chip's current state, and the native menu it opens.
+  gipc.handle('lock:countdown', (e: { sender: { id: number } }) => (fromApp(e) ? lockCountdown() : undefined))
+  gipc.on('lock:menu', (e: { sender: { id: number } }) => {
+    if (!fromApp(e)) return
+    const c = lockCountdown()
+    Menu.buildFromTemplate([
+      ...(c ? [{ label: c.rule, enabled: false }] : []),
+      { type: 'separator' as const },
+      { label: 'Add 15 minutes', enabled: !!c, click: addFifteen },
+      { label: 'Lock now', click: () => lock.lock() },
+      {
+        label: 'Lock settings...',
+        click: () => {
+          showWindow()
+          if (isUnlocked() && !win.isDestroyed()) win.webContents.send('settings:open-tab', 'Lock')
+        }
+      }
+    ]).popup({ window: win })
+  })
   gipc.handle('prefs:idle', (e: { sender: { id: number } }, v: unknown) => fromApp(e) && applyIdle(dir, v, triggers))
   gipc.handle('prefs:dnd', (e: { sender: { id: number } }, on: unknown) => {
     if (!fromApp(e)) return false
     dnd = !!on
     saveDnd(dir, dnd)
     tray.setDnd(dnd)
+    return true
+  })
+  // Quiet outside work hours (D58): its own switch, next to DND; the tray DND state is unchanged.
+  gipc.handle('prefs:quiet-work-hours', (e: { sender: { id: number } }, on: unknown) => {
+    if (!fromApp(e)) return false
+    quietWork = !!on
+    saveQuietWorkHours(dir, quietWork)
+    appendEvent(dir, `quiet outside work hours ${quietWork ? 'on' : 'off'}`)
     return true
   })
   gipc.handle('prefs:autostart', (e: { sender: { id: number } }, on: unknown) => {
@@ -763,7 +1592,12 @@ function createWindow(): BrowserWindow {
   ipcMain.handle('lock:reset', async (e, typed) => {
     if (!fromApp(e) || lock.state() === 'setup') return { error: 'Refused' }
     if (typed !== RESET_WORD) return { error: `Type ${RESET_WORD} to confirm` }
+    appendEvent(dir, 'reset (all data wiped from the app)')
     const keys = new Set([...loadAccounts(dir).map(partitionKey), ...views.keys()])
+    if (second) detach(win, second)
+    second = undefined
+    splitB = undefined
+    saveSplit(dir, undefined)
     if (attached) detach(win, attached)
     attached = undefined
     attachedId = undefined
@@ -781,6 +1615,8 @@ function createWindow(): BrowserWindow {
     if ('error' in r) return r
     accounts = []
     selectedId = undefined
+    inbox = []
+    saveInbox(dir, inbox)
     for (const k of Object.keys(counts)) delete counts[k]
     for (const k of Object.keys(sleepState)) delete sleepState[k]
     lock.reset()
@@ -792,6 +1628,18 @@ function createWindow(): BrowserWindow {
     if (isSidebarShortcut(input) && isUnlocked()) {
       e.preventDefault()
       toggleSidebar()
+      return
+    }
+    // Ctrl+K (D59): the renderer opens the quick switcher and detaches the view.
+    if (isSwitcherShortcut(input) && isUnlocked()) {
+      e.preventDefault()
+      openSwitcher()
+      return
+    }
+    // F1 (D60): the shortcut cheat sheet, from the window too.
+    if (isHelpShortcut(input) && isUnlocked()) {
+      e.preventDefault()
+      openHelp()
       return
     }
     if (zoomKeyDown(input) || switchKeyDown(input)) {
@@ -810,8 +1658,14 @@ function createWindow(): BrowserWindow {
       // Views keep running; they just leave the window. The renderer wipes its own account data on 'locked'.
       dialogOpen = false
       pending = undefined
+      pendingPick = undefined
       popups.closeAll()
+      // Sign-in pop-ups and extension pop-ups are not in the registry: close every other window on an account session.
+      const accSessions = new Set<Electron.Session>([...extSessionSet, ...accounts.map((x) => session.fromPartition(partitionOf(x))), ...identities.list().map((i) => session.fromPartition(identityPartition(i.id)))])
+      const others = BrowserWindow.getAllWindows().filter((x) => !x.isDestroyed()).map((x) => ({ id: x.id, session: x.webContents.session, w: x }))
+      for (const o of windowsToClose(others, win.id, (s) => accSessions.has(s))) o.w.close()
       if (attached) detach(win, attached)
+      if (second) detach(win, second)
       win.webContents.focus()
     }
     tray.setUnread(totalUnread(counts), !isUnlocked())
@@ -848,9 +1702,34 @@ function createWindow(): BrowserWindow {
     if (id) counts[id] = Number(n) || 0
   }
   gipc.handle('unread:get', () => ({ ...counts }))
+  // Inbox (D64): the dialog reads, marks one item read, marks all read, or clears. Every change is saved and pushed.
+  gipc.handle('inbox:get', (e: { sender: { id: number } }) => (fromApp(e) ? inboxView() : undefined))
+  gipc.handle('inbox:read', (e: { sender: { id: number } }, id: unknown) => {
+    if (!fromApp(e) || typeof id !== 'string') return undefined
+    inbox = markRead(inbox, id)
+    saveInbox(dir, inbox)
+    pushInbox()
+    return inboxView()
+  })
+  gipc.handle('inbox:read-all', (e: { sender: { id: number } }) => {
+    if (!fromApp(e)) return undefined
+    inbox = markAllRead(inbox)
+    saveInbox(dir, inbox)
+    pushInbox()
+    return inboxView()
+  })
+  gipc.handle('inbox:clear', (e: { sender: { id: number } }) => {
+    if (!fromApp(e)) return undefined
+    inbox = []
+    saveInbox(dir, inbox)
+    appendEvent(dir, 'notification inbox cleared')
+    pushInbox()
+    return inboxView()
+  })
   push()
   // Selected account gone or its service switched off: show the first account still in the sidebar, or none.
   const reconcile = () => {
+    if (splitB && !enabled().some((a) => a.id === splitB)) endSplit()
     if (enabled().some((a) => a.id === selectedId)) return
     if (attached) detach(win, attached)
     attached = undefined
@@ -895,6 +1774,7 @@ function createWindow(): BrowserWindow {
     if (!a) return snapshot()
     // A shared login logs out every account on it, so their popups go too.
     for (const x of onPartition(a, accounts)) popups.closeFor(x.id)
+    appendEvent(dir, `logout ${id} (from the app)`)
     await logOut(dir, id, {
       clearStorage,
       closeView: () => {},
@@ -907,8 +1787,12 @@ function createWindow(): BrowserWindow {
   })
   gipc.handle('accounts:remove', async (_e: unknown, id: string) => {
     if (!accounts.some((a) => a.id === id)) return snapshot()
+    if (id === splitB) endSplit()
     popups.closeFor(id)
+    const handOver = handOverHost(id, loadAccounts(dir))
+    const removedKey = accounts.find((a) => a.id === id) ? partitionKey(accounts.find((a) => a.id === id)!) : undefined
     try {
+      appendEvent(dir, `remove account ${id} (from the app)`)
       await removeAccount(dir, id, {
         clearStorage,
         reloadView: () => {},
@@ -928,7 +1812,24 @@ function createWindow(): BrowserWindow {
     } catch (err) {
       console.error('remove account failed:', err)
     }
+    // The partition survives (D36): its first remaining member becomes the host and takes extensions, links, proxy and proxy sign-in.
+    if (handOver && !loadAccounts(dir).some((x) => x.id === id) && loadAccounts(dir).some((x) => x.id === handOver.id)) applyHandOver(dir, handOver, id)
     accounts = orderedAccounts(loadAccounts(dir))
+    if (removedKey && !accounts.some((a) => partitionKey(a) === removedKey)) {
+      saveProxyAuth(dir, removedKey, undefined)
+      saveProxyAuth(dir, id, undefined)
+    }
+    // The partition's extension set is the host's alone: re-apply it for the accounts that stay on it.
+    if (removedKey) {
+      for (const m of accounts.filter((x) => partitionKey(x) === removedKey)) {
+        const v = views.get(m.id)
+        if (v && !v.webContents.isDestroyed()) void applyExtensions(owner.get(v.webContents.id) ?? m, v.webContents, win)
+      }
+    }
+    // The removed account's inbox rows go with it (D64).
+    inbox = inbox.filter((i) => accounts.some((a) => a.id === i.accountId))
+    saveInbox(dir, inbox)
+    onInbox()
     delete counts[id]
     delete sleepState[id]
     blockState.forget(id)
@@ -940,6 +1841,113 @@ function createWindow(): BrowserWindow {
   gipc.handle('accounts:zoom-reset', (_e: unknown, id: string) => {
     if (accounts.some((a) => a.id === id)) changeZoom(id, 0)
     return snapshot()
+  })
+  // Per-account proxy (D63): saved on the account, re-applied to its partition before the view reloads.
+  const reloadProxyViews = (a: Account) => {
+    for (const [id, v] of views) {
+      const held = accounts.find((x) => x.id === id)
+      if (!held || partitionKey(held) !== partitionKey(a) || v.webContents.isDestroyed()) continue
+      v.webContents.reload()
+    }
+  }
+  const applyProxyChange = async (a: Account, raw: string | undefined) => {
+    const ses = session.fromPartition(partitionOf(a))
+    await configureProxy(ses, raw)
+    await ses.closeAllConnections().catch(() => {})
+    reloadProxyViews(a)
+  }
+  /** Fetches the public address through the account's proxy session: proves the route end to end. */
+  const testProxy = async (a: Account): Promise<{ ip: string } | { error: string }> => {
+    const raw = effectiveProxy(a, accounts)
+    const p = raw ? parseProxy(raw) : undefined
+    if (!p || !p.ok) return { error: 'No proxy is set for this account.' }
+    const ses = session.fromPartition(partitionOf(a))
+    try {
+      await configureProxy(ses, raw)
+      const r = await ses.fetch('https://api.ipify.org', { signal: AbortSignal.timeout(15_000) })
+      if (!r.ok) return { error: `The proxy answered with HTTP ${r.status}.` }
+      const ip = (await r.text()).trim().slice(0, 80)
+      if (!ip) return { error: 'The proxy returned no address.' }
+      appendEvent(dir, `proxy test ${a.id} ${proxyLabel(p.value)} -> ${ip}`)
+      return { ip }
+    } catch (err) {
+      appendEvent(dir, `proxy test failed ${a.id} ${proxyLabel(p.value)}`)
+      return { error: String((err as Error)?.message ?? err) }
+    }
+  }
+  gipc.handle('accounts:proxy', async (e: { sender: { id: number } }, id: unknown, raw: unknown) => {
+    if (!fromApp(e)) return { error: 'Refused' }
+    if (typeof id !== 'string' || typeof raw !== 'string') return snapshot()
+    const a = accounts.find((x) => x.id === id)
+    if (!a) return snapshot()
+    if (!isPartitionHost(a, accounts)) return { error: 'This account follows the proxy of its shared login.' }
+    const key = a.id
+    const text = raw.trim()
+    if (!text) {
+      accounts = orderedAccounts(setAccountProxy(dir, id, undefined))
+      saveProxyAuth(dir, key, undefined)
+      await applyProxyChange(a, undefined)
+      appendEvent(dir, `proxy off ${id}`)
+      return snapshot()
+    }
+    const p = parseProxy(text)
+    if (!p.ok) return { error: p.error }
+    const rules = proxyRules(p.value)
+    const entered = p.value.username ? { username: p.value.username, password: p.value.password ?? '' } : undefined
+    const previous = loadProxyAuth(dir)[key]
+    const old = a.proxy ? parseProxy(a.proxy) : undefined
+    // A new address without a sign-in keeps the old one only when it is still the same proxy.
+    const keep = entered ?? (previous && old?.ok && sameProxy(old.value, p.value) ? previous : undefined)
+    accounts = orderedAccounts(setAccountProxy(dir, id, rules))
+    saveProxyAuth(dir, key, keep)
+    await applyProxyChange(a, rules)
+    appendEvent(dir, `proxy set ${id} ${proxyLabel(p.value)}${keep ? ' with sign-in' : ''}`)
+    return snapshot()
+  })
+  gipc.handle('proxy:test', (e: { sender: { id: number } }, id: unknown) => {
+    const a = fromApp(e) && typeof id === 'string' ? accounts.find((x) => x.id === id) : undefined
+    return a ? testProxy(a) : { error: 'Unknown account.' }
+  })
+  // Proxy chip: a native menu (it draws above the page) with the address, a real connection test and Change.
+  gipc.on('proxy:menu', (e: { sender: { id: number } }, id: string) => {
+    const a = fromApp(e) && accounts.find((x) => x.id === id)
+    if (!a) return
+    const raw = effectiveProxy(a, accounts)
+    const p = raw ? parseProxy(raw) : undefined
+    const showTest = async () => {
+      const r = await testProxy(a)
+      if (!Notification.isSupported()) return
+      const n = 'ip' in r
+        ? new Notification({ title: 'Proxy connection works', body: `Your IP: ${r.ip}` })
+        : new Notification({ title: 'Proxy connection failed', body: r.error })
+      live.add(n)
+      n.on('close', () => live.delete(n))
+      n.show()
+    }
+    Menu.buildFromTemplate(
+      proxyMenu(p?.ok ? p.value : undefined).map((i) => {
+        if (i.separator) return { type: 'separator' as const }
+        const item: Electron.MenuItemConstructorOptions = { label: i.label, enabled: i.enabled }
+        if (i.action === 'test') item.click = () => void showTest()
+        if (i.action === 'change') item.click = () => {
+          showWindow()
+          if (isUnlocked() && !win.isDestroyed()) win.webContents.send('ui:sheet', a.id)
+        }
+        return item
+      })
+    ).popup({ window: win })
+  })
+  gipc.on('sidebar:hidden', (e: { sender: { id: number } }, h: unknown) => {
+    if (!fromApp(e)) return
+    sidebarHidden = !!h
+    saveSidebarLayout(dir, { width: sidebarWidth, hidden: sidebarHidden })
+    pushLayout()
+  })
+  gipc.on('sidebar:width', (e: { sender: { id: number } }, w: unknown) => {
+    if (!fromApp(e)) return
+    sidebarWidth = clampSide(w)
+    saveSidebarLayout(dir, { width: sidebarWidth, hidden: sidebarHidden })
+    pushLayout()
   })
   gipc.on('sidebar:set', (e: { sender: { id: number } }, c: unknown) => fromApp(e) && setSidebar(!!c))
   // Reload (top bar): an asleep account wakes through the normal show path, otherwise its view reloads.
@@ -953,6 +1961,7 @@ function createWindow(): BrowserWindow {
   gipc.on('accounts:sleep', (e: { sender: { id: number } }, id: string) => {
     const a = fromApp(e) && enabled().find((x) => x.id === id)
     if (!a || hib.isAsleep(a.id)) return
+    if (attachedId === a.id || id === splitB) endSplit()
     if (attachedId === a.id && attached) {
       detach(win, attached)
       attached = undefined
@@ -1006,12 +2015,45 @@ function createWindow(): BrowserWindow {
     }
   })
   gipc.on('ui:dialog', (_e: unknown, open: boolean) => setDialog(win, !!open))
+  // Split view (D62): a native menu picks the second account; ratio updates resize both pages live and save on release.
+  gipc.on('split:menu', (e: { sender: { id: number } }, id: string) => {
+    const a = fromApp(e) && enabled().find((x) => x.id === id)
+    if (!a) return
+    const others = enabled().filter((x) => x.id !== a.id)
+    const items: Electron.MenuItemConstructorOptions[] = others.length
+      ? others.map((x) => ({
+          label: `${x.label} · ${presetFor(x.serviceId)?.name ?? x.custom?.name ?? x.serviceId}`,
+          type: 'checkbox' as const,
+          checked: splitB === x.id,
+          click: () => startSplit(x.id)
+        }))
+      : [{ label: 'No other account', enabled: false }]
+    if (splitB) items.push({ type: 'separator' as const }, { label: 'Close split', click: closeSplit })
+    Menu.buildFromTemplate(items).popup({ window: win })
+  })
+  gipc.on('split:close', (e: { sender: { id: number } }) => {
+    if (fromApp(e)) closeSplit()
+  })
+  gipc.on('split:ratio', (e: { sender: { id: number } }, r: unknown) => {
+    if (!fromApp(e) || !second) return
+    splitRatio = clampSplit(r)
+    layoutViews(win)
+  })
+  gipc.on('split:ratio-end', (e: { sender: { id: number } }, r: unknown) => {
+    if (!fromApp(e) || !second || !attachedId || !splitB) return
+    splitRatio = clampSplit(r)
+    layoutViews(win)
+    saveSplit(dir, { a: attachedId, b: splitB, ratio: splitRatio })
+    onSplitChange()
+  })
   gipc.handle('accounts:mute', (_e: unknown, id: string, muted: boolean) => {
     if (!accounts.some((a) => a.id === id)) return snapshot()
     accounts = orderedAccounts(setMuted(dir, id, !!muted))
     // The notification path reads the Account captured when the view was built: keep it current.
     const held = owner.get(views.get(id)?.webContents.id ?? -1)
     if (held) held.muted = !!muted
+    // A muted account's inbox items stay, but no longer count as unread (D64).
+    onInbox()
     return snapshot()
   })
   gipc.handle('accounts:blur', (_e: unknown, id: string, on: boolean) => {
@@ -1031,6 +2073,95 @@ function createWindow(): BrowserWindow {
     if (held) held.blurParts = accounts.find((a) => a.id === id)?.blurParts
     if (v && !v.webContents.isDestroyed()) v.webContents.send('blur:set', blurState(accounts.find((a) => a.id === id)))
     return snapshot()
+  })
+  // Chrome extension switch (D49): saved, then loaded or unloaded in the live session and WhatsApp reloads.
+  onExtChange = () => { if (!win.isDestroyed() && isUnlocked()) win.webContents.send('accounts:zoom', snapshot()) }
+  const extList = () => {
+    const times = loadUpdateTimes(dir)
+    return listInstalled(extensionsDir(dir)).map(({ id, name, version }) => ({ id, name, version, ...(times[id] ? { updated: times[id] } : {}) }))
+  }
+  gipc.handle('ext:list', (e: { sender: { id: number } }) => (fromApp(e) ? extList() : []))
+  // Weekly auto-update (D56) plus the Settings > Extensions button. The first check runs shortly after start.
+  setTimeout(() => void updateExtensions(), 60_000).unref()
+  setInterval(() => void updateExtensions(), 7 * 24 * 3600_000).unref()
+  gipc.handle('ext:update-check', (e: { sender: { id: number } }) => (fromApp(e) ? updateExtensions() : { checked: 0, updated: [] }))
+  // Add from a Chrome Web Store link (or id): downloaded once, then off for every account until turned on.
+  gipc.handle('ext:install', async (e: { sender: { id: number } }, link: string) => {
+    if (!fromApp(e)) return { error: 'Refused' }
+    const id = parseExtensionId(link)
+    if (!id) return { error: 'Paste a Chrome Web Store link, like https://chromewebstore.google.com/detail/name/<id>' }
+    try {
+      await fetchExtension(id)
+      const times = loadUpdateTimes(dir)
+      times[id] = day()
+      saveUpdateTimes(dir, times)
+      appendEvent(dir, `extension installed ${id}`)
+      return { ok: true, list: extList() }
+    } catch (err) {
+      return { error: `Could not download it: ${String((err as Error)?.message ?? err)}` }
+    }
+  })
+  gipc.handle('ext:remove', async (e: { sender: { id: number } }, id: string) => {
+    if (!fromApp(e) || typeof id !== 'string' || !/^[a-p]{32}$/.test(id)) return extList()
+    fetchExtension.removing.add(id)
+    try {
+      await fetchExtension.settle(id, 60_000, (line) => appendEvent(dir, line))
+      for (const a of accounts) if (a.extensions?.includes(id)) accounts = orderedAccounts(setExtensions(dir, a.id, toggled(a.extensions, id, false)))
+      for (const [aid, v] of views) {
+        if (v.webContents.isDestroyed()) continue
+        const sx = v.webContents.session.extensions
+        if (sx.getExtension(id)) { sx.removeExtension(id); v.webContents.reload() }
+        const held = owner.get(v.webContents.id)
+        if (held) held.extensions = accounts.find((x) => x.id === aid)?.extensions
+      }
+      rmSync(join(extensionsDir(dir), id), { recursive: true, force: true })
+      appendEvent(dir, `extension removed ${id}`)
+    } finally {
+      fetchExtension.removing.delete(id)
+    }
+    onExtChange()
+    return extList()
+  })
+  // On or off for one account: saved, loaded or unloaded in the live session, and the page reloads.
+  const setAccountExtension = async (id: string, extId: string, on: boolean) => {
+    const a0 = toggleHost(accounts, id)
+    if (!a0 || !installedIds().includes(extId)) return
+    accounts = orderedAccounts(setExtensions(dir, id, toggled(a0.extensions, extId, on)))
+    // Extensions live in the session: the host's change reaches every account on the partition.
+    for (const m of onPartition(a0, accounts)) {
+      const v = views.get(m.id)
+      const held = owner.get(v?.webContents.id ?? -1)
+      const a = accounts.find((x) => x.id === m.id)!
+      if (held) held.extensions = a.extensions
+      if (v && !v.webContents.isDestroyed()) {
+        await applyExtensions(held ?? a, v.webContents, win)
+        v.webContents.reload()
+      }
+    }
+  }
+  gipc.handle('accounts:extension', async (e: { sender: { id: number } }, id: string, extId: string, on: boolean) => {
+    const t = parseToggle(fromApp(e), id, extId, on)
+    if (t) await setAccountExtension(t.id, t.extId, t.on)
+    return snapshot()
+  })
+  // Puzzle button in the top bar: a native menu (it draws above the page) with every installed extension.
+  gipc.on('ext:menu', (e: { sender: { id: number } }, id: string) => {
+    const a = fromApp(e) && accounts.find((x) => x.id === id)
+    if (!a) return
+    const v = views.get(a.id)
+    const list = extList()
+    const host = partitionHost(a, accounts) ?? a
+    const isHost = host.id === a.id
+    const on = new Set(host.extensions ?? [])
+    const items: Electron.MenuItemConstructorOptions[] = list.length
+      ? list.flatMap((x) => [
+          { label: x.name, enabled: on.has(x.id) && !!v, click: () => v && activateExtension(v.webContents, x.id, win) },
+          { label: isHost ? `On for ${a.label}` : `Set on ${host.label}`, type: 'checkbox' as const, enabled: isHost, checked: on.has(x.id), click: () => void setAccountExtension(a.id, x.id, !on.has(x.id)).then(onExtChange) },
+          { type: 'separator' as const }
+        ])
+      : [{ label: 'No extensions yet', enabled: false }, { type: 'separator' as const }]
+    items.push({ label: 'Add or manage extensions...', click: () => win.webContents.send('settings:open-tab', 'Extensions') })
+    Menu.buildFromTemplate(items).popup({ window: win })
   })
   gipc.handle('accounts:keepdeleted', (_e: unknown, id: string, on: boolean) => {
     if (!accounts.some((a) => a.id === id)) return snapshot()
@@ -1100,8 +2231,14 @@ function createWindow(): BrowserWindow {
       setTimeout(() => notify(win, fake, { title: 'Alice', body: 'Lunch at 12?' }, () => selectFromNotification(fake)), 4000)
     )
   const first = accounts.find((a) => a.id === selectedId)
-  if (first && !hib.isAsleep(first.id)) show(win, first, pushSleep)
-  win.on('resize', () => attached?.setBounds(panelBounds(win)))
+  if (first && !hib.isAsleep(first.id)) {
+    show(win, first, pushSleep)
+    if (restorableSplit && restorableSplit.a === first.id) restoreSplit(restorableSplit)
+  } else if (savedSplit) saveSplit(dir, undefined)
+  win.on('resize', () => layoutViews(win))
+  win.on('focus', () => {
+    focusedId = attachedId
+  })
 
   const shot = process.env.GUISEDESK_SHOT
   if (shot) {
@@ -1138,7 +2275,123 @@ function createWindow(): BrowserWindow {
   return win
 }
 
-app.whenReady().then(createWindow)
-app.on('before-quit', () => {
+app.whenReady().then(async () => {
+  // Proxy passwords: encrypted with the OS keyring when there is one; settings.json entries from older versions move over.
+  setProxyAuthCodec({
+    available: () => safeStorage.isEncryptionAvailable(),
+    encrypt: (t) => safeStorage.encryptString(t),
+    decrypt: (b) => safeStorage.decryptString(b)
+  })
+  try {
+    migrateProxyAuth(dir)
+  } catch (err) {
+    appendEvent(dir, `proxy sign-in migration failed ${String((err as Error)?.message ?? err)}`)
+  }
+  await identities.migrate().catch((err) => console.warn('[guisedesk] sign-in migration failed:', err))
+  identities.start()
+  appendEvent(dir, `start v${version} electron ${process.versions.electron}`)
+  createWindow()
+  // A restored backup lists extension ids, not their files: download them again in the background (D61).
+  for (const id of restoredExtensions) {
+    void fetchExtension(id, true)
+      .then(() => appendEvent(dir, `extension restored ${id}`))
+      .catch((err) => appendEvent(dir, `extension restore failed ${id} ${String((err as Error)?.message ?? err)}`))
+  }
+  scheduleLoginCheck(15_000)
+})
+
+/** Reads WhatsApp's QR/side markers from a loaded view; undefined when the view is gone or did not answer. */
+async function whatsappPage(wc: Electron.WebContents): Promise<WaPage | undefined> {
+  try {
+    if (wc.isDestroyed()) return undefined
+    if (wc.isLoading()) {
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(t)
+          wc.removeListener('did-finish-load', done)
+          wc.removeListener('did-fail-load', done)
+          resolve()
+        }
+        const t = setTimeout(done, 5000)
+        wc.once('did-finish-load', done)
+        wc.once('did-fail-load', done)
+      })
+    }
+    // Give the page script time to replace the QR screen with the chat panel (debounce).
+    await new Promise((resolve) => setTimeout(resolve, 1500))
+    if (wc.isDestroyed()) return undefined
+    return parseWaPage(await wc.executeJavaScript(WA_PAGE_SCRIPT, true))
+  } catch {
+    return undefined
+  }
+}
+
+/** One login check at a time: a load and the start timer can both ask, and the file must not be written twice at once. */
+let loginCheckQueue: Promise<void> = Promise.resolve()
+function scheduleLoginCheck(delay: number): void {
+  setTimeout(() => {
+    loginCheckQueue = loginCheckQueue.then(checkLogins).catch(() => {})
+  }, delay).unref()
+}
+
+/**
+ * Lost-login check (D50): compares each account's login with the last start and logs any that vanished. Services
+ * use their login cookie; WhatsApp uses its IndexedDB store and, for a loaded view, the QR screen versus #side.
+ */
+async function checkLogins(): Promise<void> {
+  try {
+    const file = join(dir, 'logins.json')
+    let prev: Record<string, boolean> = {}
+    try { prev = JSON.parse(readFileSync(file, 'utf8')) } catch { /* first run */ }
+    const accounts = loadAccounts(dir)
+    const now: Record<string, boolean> = {}
+    for (const a of accounts) {
+      if (a.serviceId === 'whatsapp') {
+        const store = storeHasData(readDirSafe(waStorePath(dir, partitionKey(a))))
+        const v = views.get(a.id)
+        const page = v && !v.webContents.isDestroyed() ? await whatsappPage(v.webContents) : undefined
+        const state = whatsappLoggedIn(store, page)
+        if (state !== undefined) now[a.id] = state
+        continue
+      }
+      const rule = LOGIN_COOKIES[a.serviceId]
+      if (!rule?.names.length) continue
+      const ses = session.fromPartition(partitionOf(a))
+      const cookies = await ses.cookies.get({ domain: rule.domain })
+      now[a.id] = rule.names.every((n) => cookies.some((c) => c.name === n))
+    }
+    for (const id of lostLogins(prev, now)) {
+      const a = accounts.find((x) => x.id === id)
+      const why = a?.serviceId === 'whatsapp' ? 'login data or session gone since last start' : 'login cookie gone since last start'
+      appendEvent(dir, `lost login ${a?.serviceId} "${a?.label}" (${id}): ${why}`)
+    }
+    writeAtomic(file, JSON.stringify(now))
+  } catch (err) {
+    appendEvent(dir, `login check failed ${String(err)}`)
+  }
+}
+const quitFlush = createQuitFlush({
+  flushAll: () => {
+    const out: Promise<unknown>[] = []
+    for (const v of views.values()) {
+      if (v.webContents.isDestroyed()) continue
+      out.push(v.webContents.session.cookies.flushStore())
+      v.webContents.session.flushStorageData()
+    }
+    return out
+  },
+  exit: (code) => app.exit(code),
+  timeoutMs: 3000,
+  quit: () => app.quit()
+})
+app.on('before-quit', (e) => {
   quitting = true
+  appendEvent(dir, 'quit')
+  // Write cookies and storage to disk before exit (3 s cap), so a quit or update right after a login keeps it.
+  quitFlush.beforeQuit(e)
+})
+// Session end (logout/shutdown) and kill: same flush, then exit.
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) process.on(sig, () => {
+  appendEvent(dir, `signal ${sig}`)
+  quitFlush.signal()
 })

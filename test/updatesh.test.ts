@@ -2,8 +2,10 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
+// Flake fix (06): the 5 s default is too tight under the parallel suite (spawned git/sh, real scrypt 2^17), so give the file room.
+vi.setConfig({ testTimeout: 30_000 })
 const SCRIPT = join(__dirname, '..', 'launchers', 'update.sh')
 const git = (cwd: string, ...a: string[]) =>
   execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...a], { cwd, encoding: 'utf8' }).trim()

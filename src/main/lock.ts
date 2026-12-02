@@ -20,7 +20,7 @@ export interface LockRecord extends ScryptParams {
   waitUntil?: number
 }
 
-export const DEFAULT_PARAMS: ScryptParams = { N: 32768, r: 8, p: 1, keylen: 64 }
+export const DEFAULT_PARAMS: ScryptParams = { N: 131072, r: 8, p: 1, keylen: 64 }
 export const MAX_TRIES = 5
 export const WAIT_MS = 30_000
 
@@ -179,6 +179,18 @@ export function createLock(opts: { dir: string; now?: () => number; params?: Scr
     return { ok: true }
   }
 
+  /** After a right entry: a record made with weaker scrypt params is re-derived with the current ones and rewritten. */
+  async function upgrade(entry: string): Promise<void> {
+    if (!rec || rec.N >= params.N) return
+    try {
+      const next = await hashSecret(String(entry), params, rec.kind)
+      write(next)
+      rec = next
+    } catch {
+      /* keep the old record; it still verifies */
+    }
+  }
+
   /** The rate-limited check of an entry against the stored hash; shared by unlock and change. */
   async function check(entry: string): Promise<UnlockResult> {
     if (!rec) return { result: 'wrong' }
@@ -189,6 +201,7 @@ export function createLock(opts: { dir: string; now?: () => number; params?: Scr
         waitUntil = 0
         persist()
       }
+      await upgrade(entry)
       return { result: 'ok' }
     }
     if (++fails >= MAX_TRIES) {
