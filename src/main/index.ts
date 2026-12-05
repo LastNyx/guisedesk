@@ -55,7 +55,7 @@ import { clampSide, clampSplit, isSidebarShortcut, panelBounds as layoutBounds, 
 import { applyPendingRestore } from './backup'
 import { backupFileName } from './backuprules'
 import { runBackupWorker } from './backupengine'
-import { addInbox, inboxItem, markAllRead, markRead, unreadCount, type InboxItem } from './inbox'
+import { addInbox, inboxItem, markAccountRead, markAllRead, markRead, unreadCount, type InboxItem } from './inbox'
 import { loadInbox, saveInbox } from './inboxstore'
 
 // Both must run before `ready`. setName first: it resets the default userData path, which setPath then overrides,
@@ -801,6 +801,16 @@ function viewFor(a: Account): WebContentsView {
   return v
 }
 
+/** Inbox (D64): an account on screen counts as seen, so its items turn read. Items stay in the log; never while locked (the lock screen covers the page). */
+function seenAccount(id: string | undefined): void {
+  if (!id || !isUnlocked()) return
+  const next = markAccountRead(inbox, id)
+  if (next === inbox) return
+  inbox = next
+  saveInbox(dir, inbox)
+  onInbox()
+}
+
 /** Page notification (D4): decide, then show a native one; click shows the window and selects the account. */
 function notify(win: BrowserWindow, a: Account, p: { title?: string; body?: string; icon?: string }, onClick: () => void): void {
   const event = {
@@ -823,7 +833,10 @@ function notify(win: BrowserWindow, a: Account, p: { title?: string; body?: stri
   // Every notification is kept in the inbox, even when the native one is dropped (muted, DND, asleep).
   // While locked only the account id and a generic title are stored; the sender and the body never reach disk.
   if (!disabled.has(a.serviceId)) {
-    inbox = addInbox(inbox, inboxItem(event, { id: randomUUID(), time: Date.now(), locked }))
+    const item = inboxItem(event, { id: randomUUID(), time: Date.now(), locked })
+    // On screen in a focused, unlocked window: the user sees it now, so it is stored read (still logged).
+    const seen = !locked && win.isFocused() && (a.id === attachedId || a.id === splitB)
+    inbox = addInbox(inbox, seen ? { ...item, read: true } : item)
     saveInbox(dir, inbox)
     onInbox()
   }
@@ -884,6 +897,7 @@ function show(win: BrowserWindow, a: Account, push: () => void): void {
   attached = v
   attachedId = a.id
   focusedId = a.id
+  seenAccount(a.id)
   if (wasAsleep) {
     const done = () => {
       if (!sleepState[a.id]?.waking) return
@@ -1075,6 +1089,7 @@ function createWindow(): BrowserWindow {
     second = viewFor(b)
     attach(win, attached)
     saveSplit(dir, { a: a.id, b: b.id, ratio: splitRatio })
+    seenAccount(b.id)
     appendEvent(dir, `split view ${a.id} + ${b.id}`)
     onSplitChange()
     pushSleep()
@@ -1100,6 +1115,7 @@ function createWindow(): BrowserWindow {
     }
     second = viewFor(b)
     attach(win, attached)
+    seenAccount(b.id)
     appendEvent(dir, `split view restored ${attachedId} + ${b.id}`)
     onSplitChange()
     pushSleep()
@@ -1654,6 +1670,8 @@ function createWindow(): BrowserWindow {
     if (win.isDestroyed()) return
     if (isUnlocked()) {
       if (attached) attach(win, attached)
+      seenAccount(attachedId)
+      seenAccount(splitB)
     } else {
       // Views keep running; they just leave the window. The renderer wipes its own account data on 'locked'.
       dialogOpen = false
@@ -2238,6 +2256,8 @@ function createWindow(): BrowserWindow {
   win.on('resize', () => layoutViews(win))
   win.on('focus', () => {
     focusedId = attachedId
+    seenAccount(attachedId)
+    seenAccount(splitB)
   })
 
   const shot = process.env.GUISEDESK_SHOT

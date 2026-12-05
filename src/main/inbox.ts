@@ -48,6 +48,12 @@ export function markAllRead(items: InboxItem[]): InboxItem[] {
   return items.map((i) => (i.read ? i : { ...i, read: true }))
 }
 
+/** Marks one account's items read (D64). Returns the same array when nothing was unread, so callers can skip the save. */
+export function markAccountRead(items: InboxItem[], accountId: string): InboxItem[] {
+  if (!items.some((i) => i.accountId === accountId && !i.read)) return items
+  return items.map((i) => (i.accountId === accountId && !i.read ? { ...i, read: true } : i))
+}
+
 /** Unread items whose account is not muted (D19, D64). */
 export function unreadCount(items: InboxItem[], mutedIds: Iterable<string>): number {
   const muted = new Set(mutedIds)

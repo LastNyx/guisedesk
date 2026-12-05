@@ -7,6 +7,7 @@ import {
   filterInbox,
   groupInbox,
   inboxItem,
+  markAccountRead,
   markAllRead,
   markRead,
   MAX_INBOX,
@@ -55,6 +56,16 @@ describe('notification inbox (D64)', () => {
     expect(markRead(items, 'b').map((i) => i.read)).toEqual([false, true, false])
     expect(markRead(items, 'nope').map((i) => i.read)).toEqual([false, false, false])
     expect(markAllRead(items).every((i) => i.read)).toBe(true)
+  })
+
+  it('marks one account read, keeps every item, and returns the same array when nothing changes', () => {
+    const items = [item('a', 3), item('b', 2, { accountId: 'a2' }), item('c', 1)]
+    const out = markAccountRead(items, 'a1')
+    expect(out.map((i) => i.read)).toEqual([true, false, true])
+    expect(out).toHaveLength(3)
+    expect(items[0].read).toBe(false)
+    expect(markAccountRead(out, 'a1')).toBe(out)
+    expect(markAccountRead(items, 'nope')).toBe(items)
   })
 
   it('counts unread items but not a muted account, and keeps muted items in the list', () => {
