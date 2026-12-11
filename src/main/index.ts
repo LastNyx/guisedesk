@@ -52,7 +52,7 @@ import { handOverHost, isPartitionHost, onPartition, partitionHost, partitionKey
 import { credentialForAccount, proxyAccountFor, effectiveProxy, parseProxy, proxyLabel, proxyMenu, proxyRules, sameProxy, proxyHostOf } from './proxy'
 import { secondLaunch } from './singleinstance'
 import { clampPeekRatio, clampSide, clampSplit, isSidebarShortcut, panelBounds as layoutBounds, peekBounds, PEEK_DEFAULT, PEEK_GAP, splitBounds } from './layout'
-import { createPeek } from './peek'
+import { createPeek, switchPlan } from './peek'
 import { applyPendingRestore } from './backup'
 import { backupFileName } from './backuprules'
 import { runBackupWorker } from './backupengine'
@@ -898,7 +898,16 @@ function endSplit(save = true): void {
 
 function show(win: BrowserWindow, a: Account, push: () => void): void {
   endSplit()
-  if (attachedId !== a.id) destroyPeek()
+  const plan = switchPlan(peekAccountId, a.id, peekOn, peekParked)
+  if (plan === 'park' && peekOn) {
+    closePeek()
+    peekParked = true
+  } else if (plan === 'restore') {
+    // D86: back on the peek's account; attach() below re-adds the pane and lays it out.
+    peekParked = false
+    peekOn = true
+    pane?.webContents.setAudioMuted(false)
+  }
   if (attached) detach(win, attached)
   hib.touch(a.id)
   const wasAsleep = hib.isAsleep(a.id)
@@ -959,6 +968,7 @@ let hidden: WebContentsView | undefined
 let paneUrl: string | undefined
 let hiddenUrl: string | undefined
 let peekOn = false
+let peekParked = false
 let peekAccountId: string | undefined
 let peekRatio = PEEK_DEFAULT
 const paneIds = new Set<number>()
@@ -1063,6 +1073,7 @@ function movePeek(dir: 'next' | 'prev'): void {
 function closePeek(): void {
   if (!peekOn) return
   peekOn = false
+  peekParked = false
   if (pane) {
     if (mainWin) detach(mainWin, pane)
     pane.webContents.setAudioMuted(true)
@@ -1085,6 +1096,7 @@ function destroyPeek(): void {
   pane = hidden = undefined
   paneUrl = hiddenUrl = undefined
   peekOn = false
+  peekParked = false
   peekAccountId = undefined
   peek.reset()
   if (!had) return
