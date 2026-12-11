@@ -14,6 +14,7 @@ import SignInPicker from './SignInPicker.vue'
 import SetupScreen from './SetupScreen.vue'
 import Sidebar from './Sidebar.vue'
 import SplitDivider from './SplitDivider.vue'
+import PeekBar from './PeekBar.vue'
 import TopBar from './TopBar.vue'
 import { visibleAccounts } from '../../main/services'
 
@@ -53,6 +54,8 @@ const update = ref<UpdateInfo>({ state: 'checking' })
 const lockChip = ref<{ ms: number; rule: string } | null>(null)
 // Split view (D62): the second account and the divider position pushed by main.
 const split = ref<{ b: string; ratio: number } | undefined>()
+// Peek pane (D81): rect, position and divider pushed by main; null = closed.
+const peek = ref<PeekState | null>(null)
 // Per-account proxy (D63): a save error from main shown in the account sheet.
 const proxyError = ref('')
 const settingsTab = ref<string | undefined>()
@@ -106,6 +109,7 @@ function wipe() {
   inboxOpen.value = false
   lockChip.value = null
   split.value = undefined
+  peek.value = null
 }
 
 // Any layer that must have the service view off the window (D59): Settings, Add account, the link chooser, the dialogs.
@@ -179,6 +183,7 @@ onMounted(async () => {
     sideWidthPx.value = l.width
   })
   window.guisedesk.onSplit?.((s) => (split.value = s))
+  window.guisedesk.onPeek?.((p) => (peek.value = p))
   window.guisedesk.onUnread((c) => (counts.value = { ...c }))
   window.guisedesk.onInbox?.((s) => (inbox.value = s))
   window.guisedesk.onSelected((id) => {
@@ -324,6 +329,15 @@ function openSplitMenu() {
 
 function closeSplit() {
   window.guisedesk.closeSplit()
+}
+
+const peekAct = (a: Parameters<Window['guisedesk']['peekAct']>[0]) => window.guisedesk.peekAct(a)
+// The divider reports the left share; the pane is the rest.
+function movePeek(ratio: number) {
+  if (peek.value) window.guisedesk.setPeekRatio(1 - ratio)
+}
+function endPeekDrag(ratio: number) {
+  if (peek.value) window.guisedesk.savePeekRatio(1 - ratio)
 }
 
 function moveSplit(ratio: number) {
@@ -516,7 +530,8 @@ async function add(input: Parameters<Window['guisedesk']['add']>[0]) {
       <TopBar v-if="!settingsOpen && current" :account="current" :asleep="!!sleep[current.id]" :lock="lockChip" :proxy="current.proxy" :split="!!split" @lock-menu="openLockMenu" @proxy-menu="openProxyMenu(current!.id)" @reload="reload(current!.id)" @mute="(m) => mute(current!.id, m)" @lock="lockNow" @sleep="sleepNow(current!.id)" @settings="openSheet(current.id)" @reset-zoom="resetZoom(current!.id)" :ads-on="block.ads" :blocked="block.accounts[current.id]?.blocked ?? 0" :popup="block.accounts[current.id]?.popup" @open-popup="openBlockedPopup(current!.id)" @shield="shieldMenu(current!.id)" @extensions="extensionMenu(current!.id)" @split-menu="openSplitMenu" @close-split="closeSplit" />
       <Settings v-if="settingsOpen" :accounts="accounts" :disabled="disabled" :update="update" :tab="settingsTab" @check="checkUpdate" @apply="applyUpdate" @back="closeSettings" @toggle="toggleService" @open="(id) => (sheetId = id)" @unmute="(id) => mute(id, false)" @reset="resetting = true" @shortcuts="openHelp" />
       <AsleepPanel v-else-if="sleeping" :account="sleeping" :minutes="sleep[sleeping.id].minutes" @wake="select(sleeping.id)" />
-      <div v-else class="panel"><SplitDivider v-if="split" :ratio="split.ratio" @move="moveSplit" @end="endSplitDrag" /></div>
+      <div v-else class="panel"><SplitDivider v-if="split" :ratio="split.ratio" @move="moveSplit" @end="endSplitDrag" /><SplitDivider v-if="peek" :ratio="peek.divider" @move="movePeek" @end="endPeekDrag" /></div>
+      <PeekBar v-if="peek" :index="peek.index" :total="peek.total" :rect="peek.bar" @act="peekAct" />
     </main>
     <AccountSheet
       v-if="settingsOpen && sheetAccount"

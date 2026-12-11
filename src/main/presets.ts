@@ -24,6 +24,8 @@ export interface Preset {
   keepDeleted?: boolean
   /** Mouse drag scrolls sideways rows of media (D44). */
   dragScroll?: boolean
+  /** Grid tiles that open in a peek pane beside the grid (D80); `paneCss` hides the site's chrome inside the pane (D81). */
+  peek?: { tile: string; exclude: string; paneCss: string }
 }
 
 // Plain Chrome UA, no Electron or app tokens (WhatsApp Web refuses Electron's).
@@ -77,6 +79,10 @@ const BLUR: Record<string, NonNullable<Preset['blurMedia']>> = {
 for (const x of PRESETS) if (BLUR[x.id]) x.blurMedia = BLUR[x.id]
 for (const x of PRESETS) if (x.id === 'x') x.dragScroll = true
 for (const x of PRESETS) if (x.id === 'whatsapp') x.keepDeleted = true
+// Best effort (D80, D81): Explore/profile tiles are real post links; the pane CSS drops Instagram's nav chrome and drifts with the site.
+for (const x of PRESETS)
+  if (x.id === 'instagram')
+    x.peek = { tile: 'a[href*="/p/"], a[href*="/reel/"]', exclude: 'article, [role="dialog"]', paneCss: 'nav, [role="navigation"], footer { display: none !important; }' }
 
 /** Custom URL service: kind feed by default; start URL and hosts come from the account. */
 export const CUSTOM_PRESET_ID = 'custom'

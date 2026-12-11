@@ -55,3 +55,24 @@ export const splitRatioAt = (clientX: number, left: number, width: number): numb
 /** Ctrl+B, as Electron reports it in before-input-event. */
 export const isSidebarShortcut = (i: { type: string; control?: boolean; alt?: boolean; meta?: boolean; key: string }): boolean =>
   i.type === 'keyDown' && !!i.control && !i.alt && !i.meta && i.key.toLowerCase() === 'b'
+
+// Peek pane (D81): the grid keeps the left, the post pane (bar on top) the right, a 12px divider gap between, each at least 360px.
+export const PEEK_GAP = 12
+export const PEEK_BAR_H = 44
+export const PEEK_MIN = 360
+export const PEEK_DEFAULT = 0.45
+export const clampPeekRatio = (r: unknown): number => (typeof r === 'number' && Number.isFinite(r) ? Math.min(0.8, Math.max(0.2, r)) : PEEK_DEFAULT)
+
+/** Grid, bar and pane bounds for a panel; `ratio` is the pane's share of the panel width. */
+export function peekBounds(panel: Bounds, ratio: number): { grid: Bounds; bar: Bounds; pane: Bounds } {
+  const room = Math.max(0, panel.width - PEEK_GAP)
+  const want = Math.round(panel.width * clampPeekRatio(ratio))
+  const paneW = room < 2 * PEEK_MIN ? Math.floor(room / 2) : Math.min(room - PEEK_MIN, Math.max(PEEK_MIN, want))
+  const gridW = room - paneW
+  const x = panel.x + gridW + PEEK_GAP
+  return {
+    grid: { x: panel.x, y: panel.y, width: gridW, height: panel.height },
+    bar: { x, y: panel.y, width: paneW, height: Math.min(PEEK_BAR_H, panel.height) },
+    pane: { x, y: panel.y + PEEK_BAR_H, width: paneW, height: Math.max(0, panel.height - PEEK_BAR_H) }
+  }
+}

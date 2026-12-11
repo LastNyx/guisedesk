@@ -111,6 +111,16 @@ interface Snapshot {
   split?: { b: string; ratio: number }
 }
 
+/** Peek pane state (D81): `ratio` is the pane's share of the panel, `divider` where the gap sits as a share of the panel width. */
+interface PeekState {
+  index: number
+  total: number
+  url: string
+  ratio: number
+  divider: number
+  bar: { x: number; y: number; width: number; height: number }
+}
+
 interface LockInfo {
   state: 'setup' | 'locked' | 'unlocked'
   kind?: 'pin' | 'password'
@@ -185,6 +195,11 @@ interface Window {
     setSplitRatio(ratio: number): void
     saveSplitRatio(ratio: number): void
     onSplit(cb: (s: { b: string; ratio: number } | undefined) => void): void
+    /** Peek pane (D81): main pushes the bar's rect and position (null = closed); the bar's buttons and the divider answer. */
+    onPeek(cb: (p: PeekState | null) => void): void
+    peekAct(act: 'prev' | 'next' | 'full' | 'popup' | 'copy' | 'close'): void
+    setPeekRatio(ratio: number): void
+    savePeekRatio(ratio: number): void
     /** Dialog open: main detaches the service view so the dialog is not hidden behind it. */
     dialog(open: boolean): void
     /** Ctrl+K (D59): main asks for the quick switcher, from the window or a service view. */

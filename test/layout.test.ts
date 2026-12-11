@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { clampSplit, isSidebarShortcut, panelBounds, SIDE_FULL, SIDE_MINI, sideWidth, splitBounds, splitRatioAt, SPLIT_GAP } from '../src/main/layout'
+import { clampPeekRatio, clampSplit, peekBounds, PEEK_BAR_H, PEEK_DEFAULT, PEEK_GAP, isSidebarShortcut, panelBounds, SIDE_FULL, SIDE_MINI, sideWidth, splitBounds, splitRatioAt, SPLIT_GAP } from '../src/main/layout'
 
 describe('layout (shared by renderer and main)', () => {
   it('sidebar is 232px full and 64px collapsed (D26)', () => {
@@ -57,5 +57,34 @@ describe('split view (D62)', () => {
     expect(splitRatioAt(100, 100, 800)).toBe(0.2)
     expect(splitRatioAt(900, 100, 800)).toBe(0.8)
     expect(splitRatioAt(500, 100, 0)).toBe(0.5)
+  })
+})
+
+describe('peek view (D81)', () => {
+  const panel = { x: 248, y: 58, width: 1000, height: 700 }
+  it('splits the panel by the ratio with a 12px gap and a 44px bar over the pane', () => {
+    expect([PEEK_GAP, PEEK_BAR_H, PEEK_DEFAULT]).toEqual([12, 44, 0.45])
+    const { grid, bar, pane } = peekBounds(panel, 0.45)
+    expect(pane.width).toBe(450)
+    expect(grid).toEqual({ x: 248, y: 58, width: 538, height: 700 })
+    expect(bar).toEqual({ x: 798, y: 58, width: 450, height: 44 })
+    expect(pane).toEqual({ x: 798, y: 102, width: 450, height: 656 })
+    expect(grid.width + PEEK_GAP + pane.width).toBe(panel.width)
+  })
+  it('keeps 360px for the grid and for the pane', () => {
+    expect(peekBounds(panel, 0.1).pane.width).toBe(360)
+    expect(peekBounds(panel, 0.9).grid.width).toBe(360)
+    expect(peekBounds(panel, 0.9).pane.width).toBe(1000 - 12 - 360)
+  })
+  it('a panel too narrow for both halves is shared evenly', () => {
+    const { grid, pane } = peekBounds({ ...panel, width: 600 }, 0.45)
+    expect(grid.width + 12 + pane.width).toBe(600)
+    expect(Math.abs(grid.width - pane.width)).toBeLessThanOrEqual(1)
+  })
+  it('clampPeekRatio keeps 20..80 percent and defaults a bad value', () => {
+    expect(clampPeekRatio(0.1)).toBe(0.2)
+    expect(clampPeekRatio(0.95)).toBe(0.8)
+    expect(clampPeekRatio('x')).toBe(0.45)
+    expect(clampPeekRatio(0.6)).toBe(0.6)
   })
 })
