@@ -33,3 +33,10 @@ export function createPeek() {
     }
   }
 }
+
+/** D86: what an account switch does to the peek. 'park' = close like Esc but remember it was open; 'restore' = reopen a parked one. */
+export function switchPlan(peekAccountId: string | undefined, nextId: string, open: boolean, parked: boolean): 'park' | 'restore' | 'none' {
+  if (!peekAccountId) return 'none'
+  if (peekAccountId !== nextId) return 'park'
+  return parked && !open ? 'restore' : 'none'
+}

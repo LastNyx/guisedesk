@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it } from 'vitest'
 import { isEditable, markTiles, parsePaneHint, parsePeekHint, peekKey, peekTarget, tileList } from '../src/preload/peek'
-import { createPeek } from '../src/main/peek'
+import { createPeek, switchPlan } from '../src/main/peek'
 import { PRESETS } from '../src/main/presets'
 
 const hint = { tile: 'a[href*="/p/"], a[href*="/reel/"]', exclude: 'article, [role="dialog"]', paneCss: 'nav { display: none !important; }' }
@@ -122,6 +122,21 @@ describe('createPeek', () => {
     const p = createPeek()
     p.open(list, 5)
     expect(p.current()).toBeNull()
+  })
+})
+
+describe('switchPlan (D86)', () => {
+  it('switching away from an open peek parks it, a closed one stays closed', () => {
+    expect(switchPlan('ig', 'wa', true, false)).toBe('park')
+    expect(switchPlan('ig', 'wa', false, false)).toBe('park')
+    expect(switchPlan('ig', 'ig', false, true)).toBe('restore')
+  })
+  it('coming back restores only a parked-open peek', () => {
+    expect(switchPlan('ig', 'ig', false, false)).toBe('none')
+    expect(switchPlan('ig', 'ig', true, false)).toBe('none')
+  })
+  it('no peek account means nothing to do', () => {
+    expect(switchPlan(undefined, 'wa', false, false)).toBe('none')
   })
 })
 
