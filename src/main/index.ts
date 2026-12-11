@@ -51,7 +51,8 @@ import { PARTS, partsOn, type Part } from '../preload/blur'
 import { handOverHost, isPartitionHost, onPartition, partitionHost, partitionKey, partitionOf } from './sharing'
 import { credentialForAccount, proxyAccountFor, effectiveProxy, parseProxy, proxyLabel, proxyMenu, proxyRules, sameProxy, proxyHostOf } from './proxy'
 import { secondLaunch } from './singleinstance'
-import { clampSide, clampSplit, isSidebarShortcut, panelBounds as layoutBounds, splitBounds } from './layout'
+import { clampPeekRatio, clampSide, clampSplit, isSidebarShortcut, panelBounds as layoutBounds, peekBounds, PEEK_DEFAULT, PEEK_GAP, splitBounds } from './layout'
+import { createPeek } from './peek'
 import { applyPendingRestore } from './backup'
 import { backupFileName } from './backuprules'
 import { runBackupWorker } from './backupengine'
@@ -436,10 +437,10 @@ function openFromView(wc: Electron.WebContents, a: Account, url: string, disposi
 }
 
 /** Link policy (D8): in-app loads in this view; a tab-style open (D37) gets a popup; mailto goes out; the rest is denied or external. */
-function hookLinks(v: WebContentsView, a: Account): void {
+function hookLinks(v: WebContentsView, a: Account, counted = true): void {
   const wc = v.webContents
   hookNav(wc, a)
-  trackGestures(wc, a.id, true)
+  trackGestures(wc, a.id, counted)
   hookSignInWindows(wc, a)
   wc.setWindowOpenHandler(({ url, disposition }) => {
     if (blockedPopup(wc, a.id, url, disposition)) return { action: 'deny' }
@@ -484,7 +485,7 @@ function hookLinks(v: WebContentsView, a: Account): void {
     }
   })
   wc.on('page-title-updated', (_e, title) => {
-    if (fakeCounts) return
+    if (fakeCounts || !counted) return
     counts[a.id] = parseUnread(title, presetFor(a.serviceId))
     onCounts()
   })
@@ -766,7 +767,7 @@ function viewFor(a: Account): WebContentsView {
         contextIsolation: true,
         devTools,
         preload: join(__dirname, '../preload/index.js'),
-        additionalArguments: ['--gd-service', ...(presetFor(a.serviceId)?.postLink ? ['--gd-postlink=' + JSON.stringify(presetFor(a.serviceId)!.postLink)] : []), ...(presetFor(a.serviceId)?.blurMedia ? ['--gd-blur=' + JSON.stringify(presetFor(a.serviceId)!.blurMedia)] : []), ...(presetFor(a.serviceId)?.dragScroll ? ['--gd-dragscroll'] : []), ...(presetFor(a.serviceId)?.keepDeleted ? ['--gd-wakeep'] : [])]
+        additionalArguments: ['--gd-service', ...(presetFor(a.serviceId)?.peek ? ['--gd-peek=' + JSON.stringify(presetFor(a.serviceId)!.peek)] : []), ...(presetFor(a.serviceId)?.postLink ? ['--gd-postlink=' + JSON.stringify(presetFor(a.serviceId)!.postLink)] : []), ...(presetFor(a.serviceId)?.blurMedia ? ['--gd-blur=' + JSON.stringify(presetFor(a.serviceId)!.blurMedia)] : []), ...(presetFor(a.serviceId)?.dragScroll ? ['--gd-dragscroll'] : []), ...(presetFor(a.serviceId)?.keepDeleted ? ['--gd-wakeep'] : [])]
       }
     })
     owner.set(v.webContents.id, a)
@@ -781,6 +782,9 @@ function viewFor(a: Account): WebContentsView {
     v.webContents.setUserAgent(preset?.userAgent ?? CHROME_UA)
     hookLinks(v, a)
     hookContextMenu(v.webContents)
+    // Peek (D80): the grid page is the one the pane belongs to; a full navigation drops the pane, a load tells the page its state.
+    v.webContents.on('did-navigate', () => v === attached && destroyPeek())
+    v.webContents.on('did-finish-load', () => v === attached && peekPush())
     // Saved zoom (D32): applied now and again after each load (a new origin starts at 100%).
     v.webContents.setZoomLevel(a.zoom ?? 0)
     v.webContents.on('dom-ready', () => v!.webContents.setZoomLevel(owner.get(v!.webContents.id)?.zoom ?? 0))
@@ -854,7 +858,9 @@ function attach(win: BrowserWindow, v: WebContentsView): void {
   if (win.isDestroyed() || dialogOpen || !isUnlocked() || attached !== v || (attachedId && sleepState[attachedId]?.waking)) return
   if (!win.contentView.children.includes(v)) win.contentView.addChildView(v)
   if (second && !win.contentView.children.includes(second)) win.contentView.addChildView(second)
+  if (peekOn && pane && !win.contentView.children.includes(pane)) win.contentView.addChildView(pane)
   layoutViews(win)
+  peekPush()
 }
 
 function detach(win: BrowserWindow, v: WebContentsView): void {
@@ -869,6 +875,11 @@ function layoutViews(win: BrowserWindow): void {
     const { left, right } = splitBounds(b, splitRatio)
     attached.setBounds(left)
     second.setBounds(right)
+  } else if (peekOn && pane) {
+    const { grid, pane: p } = peekBounds(b, peekRatio)
+    attached.setBounds(grid)
+    pane.setBounds(p)
+    peekRect()
   } else attached.setBounds(b)
 }
 
@@ -881,11 +892,13 @@ function endSplit(save = true): void {
   focusedId = undefined
   if (save) saveSplit(dir, undefined)
   if (mainWin && attached) layoutViews(mainWin)
+  peekPush()
   onSplitChange()
 }
 
 function show(win: BrowserWindow, a: Account, push: () => void): void {
   endSplit()
+  if (attachedId !== a.id) destroyPeek()
   if (attached) detach(win, attached)
   hib.touch(a.id)
   const wasAsleep = hib.isAsleep(a.id)
@@ -916,6 +929,7 @@ function show(win: BrowserWindow, a: Account, push: () => void): void {
 function sleepAccount(a: Account, minutes = limitMinutes(a) ?? 0): void {
   popups.closeFor(a.id)
   if (a.id === splitB) endSplit()
+  if (a.id === peekAccountId) destroyPeek()
   const v = views.get(a.id)
   if (v) {
     owner.delete(v.webContents.id)
@@ -932,7 +946,150 @@ function setDialog(win: BrowserWindow, open: boolean): void {
   if (open) {
     detach(win, attached)
     if (second) detach(win, second)
+    if (pane) detach(win, pane)
+    peekPush()
   } else attach(win, attached)
+}
+
+// Peek pane (D80-D85): a second view beside the grid, plus one hidden view that preloads the next post. Both live on the
+// attached account's partition and stay alive after the pane closes (D83); they are destroyed with the account's screen.
+const peek = createPeek()
+let pane: WebContentsView | undefined
+let hidden: WebContentsView | undefined
+let paneUrl: string | undefined
+let hiddenUrl: string | undefined
+let peekOn = false
+let peekAccountId: string | undefined
+let peekRatio = PEEK_DEFAULT
+const paneIds = new Set<number>()
+
+/** Peek is off while locked and while split view is on (D85). */
+const peekAllowed = (): boolean => !!attached && !!attachedId && !second && isUnlocked()
+const pauseVideos = (wc: Electron.WebContents): void => void wc.executeJavaScript("document.querySelectorAll('video').forEach((v) => v.pause())").catch(() => {})
+const loadIn = (v: WebContentsView, url: string): void => void v.webContents.loadURL(url).catch(() => {})
+
+function peekView(a: Account, muted: boolean): WebContentsView {
+  const v = new WebContentsView({
+    webPreferences: {
+      partition: partitionOf(a),
+      sandbox: true,
+      contextIsolation: true,
+      devTools,
+      preload: join(__dirname, '../preload/index.js'),
+      additionalArguments: ['--gd-service', '--gd-peekpane=' + JSON.stringify(presetFor(a.serviceId)?.peek)]
+    }
+  })
+  const wc = v.webContents
+  paneIds.add(wc.id)
+  wc.setUserAgent(presetFor(a.serviceId)?.userAgent ?? CHROME_UA)
+  v.setBorderRadius(VIEW_RADIUS)
+  hookLinks(v, a, false)
+  hookContextMenu(wc)
+  wc.setZoomLevel(a.zoom ?? 0)
+  wc.on('dom-ready', () => wc.setZoomLevel(a.zoom ?? 0))
+  wc.setAudioMuted(muted)
+  // A view that is not the shown pane (the preload view) must not play.
+  wc.on('did-finish-load', () => v !== pane && pauseVideos(wc))
+  return v
+}
+
+/** What the renderer draws the bar and divider from, null while there is nothing to show. */
+function peekRect(): void {
+  const w = mainWin
+  if (!w || w.isDestroyed()) return
+  const cur = peekOn && pane && attached && !dialogOpen && isUnlocked() ? peek.current() : null
+  if (!cur) return void w.webContents.send('peek:changed', null)
+  const b = panelBounds(w)
+  const l = peekBounds(b, peekRatio)
+  const width = b.width || 1
+  w.webContents.send('peek:changed', { index: peek.index(), total: peek.total(), url: cur, ratio: l.pane.width / width, divider: (l.grid.width + PEEK_GAP / 2) / width, bar: l.bar })
+}
+
+/** Tells the renderer and the grid page where the peek is (the page dims seen tiles, marks the current one, knows if a click may open). */
+function peekPush(): void {
+  peekRect()
+  if (attached && !attached.webContents.isDestroyed())
+    attached.webContents.send('peek:state', { allowed: peekAllowed(), open: peekOn, current: peekOn ? peek.current() : null, seen: [...peek.seen()] })
+}
+
+/** Shows `url` in the pane: swaps with the preload view when it already holds it, else loads it; then refills the preload view. */
+function showPeekUrl(url: string): void {
+  if (!pane || !hidden) return
+  if (hiddenUrl === url && paneUrl !== url) {
+    const old = pane
+    pane = hidden
+    hidden = old
+    ;[paneUrl, hiddenUrl] = [hiddenUrl, paneUrl]
+    if (mainWin) detach(mainWin, old)
+    old.webContents.setAudioMuted(true)
+    pauseVideos(old.webContents)
+    pane.webContents.setAudioMuted(false)
+    if (mainWin && attached) attach(mainWin, attached)
+  } else if (paneUrl !== url) {
+    loadIn(pane, url)
+    paneUrl = url
+  }
+  const next = peek.preloadUrl()
+  if (next && hiddenUrl !== next) {
+    loadIn(hidden, next)
+    hiddenUrl = next
+  }
+}
+
+function openPeek(a: Account, urls: string[], index: number): void {
+  if (peekAccountId !== a.id) destroyPeek()
+  peek.open(urls, index)
+  const url = peek.current()
+  if (!url || !attached) return
+  peekAccountId = a.id
+  pane ??= peekView(a, false)
+  hidden ??= peekView(a, true)
+  peekOn = true
+  pane.webContents.setAudioMuted(false)
+  showPeekUrl(url)
+  if (mainWin) attach(mainWin, attached)
+  pane.webContents.focus()
+}
+
+function movePeek(dir: 'next' | 'prev'): void {
+  const url = peekOn ? peek.move(dir) : null
+  if (!url) return
+  showPeekUrl(url)
+  pane?.webContents.focus()
+  peekPush()
+}
+
+/** Close (Esc, bar button): the pane leaves the window, silent and paused, but stays alive for a quick reopen (D83). */
+function closePeek(): void {
+  if (!peekOn) return
+  peekOn = false
+  if (pane) {
+    if (mainWin) detach(mainWin, pane)
+    pane.webContents.setAudioMuted(true)
+    pauseVideos(pane.webContents)
+  }
+  if (mainWin && attached) layoutViews(mainWin)
+  peekPush()
+  attached?.webContents.focus()
+}
+
+/** Account switch, lock, hibernate, split start, removal, reset or a new grid page: both views go. */
+function destroyPeek(): void {
+  const had = peekOn || pane || hidden
+  for (const v of [pane, hidden]) {
+    if (!v) continue
+    if (mainWin) detach(mainWin, v)
+    paneIds.delete(v.webContents.id)
+    if (!v.webContents.isDestroyed()) v.webContents.close()
+  }
+  pane = hidden = undefined
+  paneUrl = hiddenUrl = undefined
+  peekOn = false
+  peekAccountId = undefined
+  peek.reset()
+  if (!had) return
+  if (mainWin && attached) layoutViews(mainWin)
+  peekPush()
 }
 
 let mainWin: BrowserWindow | undefined
@@ -1006,6 +1163,11 @@ function createWindow(): BrowserWindow {
   })
 
   disabled = new Set(loadDisabled(dir))
+  try {
+    peekRatio = clampPeekRatio(JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')).peekRatio)
+  } catch {
+    peekRatio = PEEK_DEFAULT
+  }
   sidebarCollapsed = loadSidebarCollapsed(dir)
   // The rail changes the panel width: tell the renderer and resize the attached view at once.
   const setSidebar = (c: boolean) => {
@@ -1080,6 +1242,7 @@ function createWindow(): BrowserWindow {
     const b = enabled().find((x) => x.id === bId)
     if (!a || !b || b.id === a.id || (splitB === b.id && second)) return
     if (second) endSplit(false)
+    destroyPeek()
     splitB = b.id
     splitRatio = clampSplit(splitRatio)
     if (hib.isAsleep(b.id)) {
@@ -1107,6 +1270,7 @@ function createWindow(): BrowserWindow {
       saveSplit(dir, undefined)
       return
     }
+    destroyPeek()
     splitB = b.id
     splitRatio = clampSplit(s.ratio)
     if (hib.isAsleep(b.id)) {
@@ -1216,10 +1380,58 @@ function createWindow(): BrowserWindow {
     const u = a && isUnlocked() ? acceptPopupRequest(url, a) : null
     if (a && u) openPopup(a, u)
   })
+  // Peek pane (D80-D83). Page side: only the attached grid view may open, it or the pane may press keys; urls must route in-app.
+  ipcMain.removeAllListeners('peek:open')
+  ipcMain.on('peek:open', (e, p) => {
+    const a = attached && e.sender.id === attached.webContents.id ? owner.get(e.sender.id) : undefined
+    if (!a || !peekAllowed() || !presetFor(a.serviceId)?.peek || !p || typeof p !== 'object') return
+    const url = acceptPopupRequest(p.url, a)
+    if (!url) return
+    const urls = [...new Set<string>((Array.isArray(p.list) ? p.list.slice(0, 500) : []).map((u: unknown) => acceptPopupRequest(u, a)).filter((u: string | null): u is string => !!u))]
+    if (!urls.includes(url)) urls.splice(0, urls.length, url)
+    openPeek(a, urls, urls.indexOf(url))
+  })
+  ipcMain.removeAllListeners('peek:key')
+  ipcMain.on('peek:key', (e, k) => {
+    if (!peekOn || !isUnlocked() || (e.sender.id !== attached?.webContents.id && e.sender.id !== pane?.webContents.id)) return
+    if (k === 'prev' || k === 'next') movePeek(k)
+    else if (k === 'close') closePeek()
+  })
+  // App side: the bar's buttons and the divider.
+  gipc.on('peek:act', (e: { sender: { id: number } }, act: unknown) => {
+    const url = peek.current()
+    const a = attached ? owner.get(attached.webContents.id) : undefined
+    if (!fromApp(e) || !peekOn || !url || !a) return
+    if (act === 'prev' || act === 'next') movePeek(act)
+    else if (act === 'close') closePeek()
+    else if (act === 'popup') openPopup(a, url)
+    else if (act === 'copy') clipboard.writeText(url)
+    else if (act === 'full') {
+      closePeek()
+      void attached!.webContents.loadURL(url).catch(() => {})
+    }
+  })
+  gipc.on('peek:ratio', (e: { sender: { id: number } }, r: unknown) => {
+    if (!fromApp(e) || !peekOn) return
+    peekRatio = clampPeekRatio(r)
+    layoutViews(win)
+  })
+  gipc.on('peek:ratio-end', (e: { sender: { id: number } }, r: unknown) => {
+    if (!fromApp(e) || !peekOn) return
+    peekRatio = clampPeekRatio(r)
+    layoutViews(win)
+    let settings: Record<string, unknown> = {}
+    try {
+      settings = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8'))
+    } catch {
+      /* first write */
+    }
+    writeAtomic(join(dir, 'settings.json'), JSON.stringify({ ...settings, peekRatio }, null, 2), undefined, 0o600)
+  })
   ipcMain.on('post:at-result', (e, id, url) => {
     if (owner.has(e.sender.id) && typeof id === 'number') postWaiters.get(id)?.(typeof url === 'string' ? url : null)
   })
-  ipcMain.on('idle:touch', (e) => (fromApp(e) || owner.has(e.sender.id)) && triggers.touch())
+  ipcMain.on('idle:touch', (e) => (fromApp(e) || owner.has(e.sender.id) || paneIds.has(e.sender.id)) && triggers.touch())
   // Self-update (D29): check once the window is up and every 12 h; apply hands over to a temp copy of update.sh and quits.
   const root = appRoot(app.getAppPath(), existsSync)
   let update: UpdateInfo | { state: 'checking' } = { state: 'checking' }
@@ -1610,6 +1822,7 @@ function createWindow(): BrowserWindow {
     if (typed !== RESET_WORD) return { error: `Type ${RESET_WORD} to confirm` }
     appendEvent(dir, 'reset (all data wiped from the app)')
     const keys = new Set([...loadAccounts(dir).map(partitionKey), ...views.keys()])
+    destroyPeek()
     if (second) detach(win, second)
     second = undefined
     splitB = undefined
@@ -1682,6 +1895,7 @@ function createWindow(): BrowserWindow {
       const accSessions = new Set<Electron.Session>([...extSessionSet, ...accounts.map((x) => session.fromPartition(partitionOf(x))), ...identities.list().map((i) => session.fromPartition(identityPartition(i.id)))])
       const others = BrowserWindow.getAllWindows().filter((x) => !x.isDestroyed()).map((x) => ({ id: x.id, session: x.webContents.session, w: x }))
       for (const o of windowsToClose(others, win.id, (s) => accSessions.has(s))) o.w.close()
+      destroyPeek()
       if (attached) detach(win, attached)
       if (second) detach(win, second)
       win.webContents.focus()
@@ -1806,6 +2020,7 @@ function createWindow(): BrowserWindow {
   gipc.handle('accounts:remove', async (_e: unknown, id: string) => {
     if (!accounts.some((a) => a.id === id)) return snapshot()
     if (id === splitB) endSplit()
+    if (id === peekAccountId) destroyPeek()
     popups.closeFor(id)
     const handOver = handOverHost(id, loadAccounts(dir))
     const removedKey = accounts.find((a) => a.id === id) ? partitionKey(accounts.find((a) => a.id === id)!) : undefined

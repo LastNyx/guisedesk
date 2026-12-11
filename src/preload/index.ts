@@ -4,6 +4,7 @@ import { countsAsInput } from './touch'
 import { parseHint, pickPostLink } from './postlink'
 import { blurCss, parseBlurHint, watchBlur, type Part } from './blur'
 import { parseDragHint, watchDragScroll } from './dragscroll'
+import { isEditable, markTiles, parsePaneHint, parsePeekHint, peekKey, peekTarget, PEEK_CSS, tileList } from './peek'
 import { parseWakeepHint, wakeepScript } from './wakeep'
 
 // Service views (flagged by main with --gd-service) get only a notification shim; the app bridge is not exposed to them.
@@ -59,6 +60,54 @@ if (service) {
       e.preventDefault()
       ipcRenderer.send('popup:request', url)
     }, true)
+  }
+  // D80-D84 grid views (--gd-peek): a plain left-click on a tile opens main's peek pane instead of Instagram's overlay.
+  const peek = parsePeekHint(process.argv)
+  const peekPane = parsePaneHint(process.argv)
+  // D82: the same keys move the pane from the grid page (only while it is open) and from inside the pane.
+  const keys = (on: () => boolean) => window.addEventListener('keydown', (e) => {
+    const k = peekKey(e.key)
+    if (!k || !on() || e.ctrlKey || e.metaKey || e.altKey || isEditable(e.target)) return
+    e.preventDefault()
+    e.stopImmediatePropagation()
+    ipcRenderer.send('peek:key', k)
+  }, true)
+  if (peek) {
+    let st: { allowed: boolean; open: boolean; current: string | null; seen: string[] } = { allowed: false, open: false, current: null, seen: [] }
+    let styled = false
+    let lastCurrent: string | null = null
+    let queued = false
+    const paint = () => {
+      queued = false
+      if (!styled && (st.seen.length || st.current)) {
+        styled = true
+        const el = document.createElement('style')
+        el.textContent = PEEK_CSS
+        document.head.append(el)
+      }
+      const cur = markTiles(document, peek, st.seen, st.current)
+      if (st.current !== lastCurrent) {
+        lastCurrent = st.current
+        cur?.scrollIntoView({ block: 'nearest' })
+      }
+    }
+    // Instagram re-renders its grid: marks are put back after DOM changes.
+    const again = () => { if (!queued && (st.seen.length || st.current)) { queued = true; requestAnimationFrame(paint) } }
+    window.addEventListener('DOMContentLoaded', () => new MutationObserver(again).observe(document.body, { childList: true, subtree: true }), { once: true })
+    ipcRenderer.on('peek:state', (_e, s) => { st = s; paint() })
+    window.addEventListener('click', (e) => {
+      const a = st.allowed ? peekTarget(e, peek) : null
+      if (!a) return
+      const list = tileList(document, peek)
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      ipcRenderer.send('peek:open', { url: a.href, list, index: list.indexOf(a.href) })
+    }, true)
+    keys(() => st.open)
+  }
+  if (peekPane) {
+    keys(() => true)
+    window.addEventListener('DOMContentLoaded', () => { try { webFrame.insertCSS(peekPane.paneCss) } catch (e) { console.warn('[guisedesk] pane css failed', e) } }, { once: true })
   }
   // D44: drag to scroll sideways media rows (X).
   if (parseDragHint(process.argv)) {
@@ -213,5 +262,9 @@ if (service) {
   add: (input: unknown) => ipcRenderer.invoke('accounts:add', input),
   onLinkChoose: (cb: (r: unknown) => void) => ipcRenderer.on('links:choose', (_e, r) => cb(r)),
   chooseLink: (id: number, choice: string | null) => ipcRenderer.send('links:chosen', id, choice),
+  onPeek: (cb: (p: unknown) => void) => ipcRenderer.on('peek:changed', (_e, p) => cb(p)),
+  peekAct: (act: string) => ipcRenderer.send('peek:act', act),
+  setPeekRatio: (ratio: number) => ipcRenderer.send('peek:ratio', ratio),
+  savePeekRatio: (ratio: number) => ipcRenderer.send('peek:ratio-end', ratio),
   onSelected: (cb: (id: string) => void) => ipcRenderer.on('accounts:selected', (_e, id) => cb(id))
 })
