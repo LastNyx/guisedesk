@@ -86,20 +86,16 @@ for (const x of PRESETS)
   if (x.id === 'instagram')
     x.peek = { tile: 'a[href*="/p/"], a[href*="/reel/"]', exclude: 'article, [role="dialog"]', paneCss: 'nav, [role="navigation"], footer { display: none !important; }' }
 
-// Best effort (D87-D90); X's markup drifts, so the planner tunes this live. Sizes are the custom properties at the top.
-// Media boxes use inline padding-bottom spacers with absolute children, so the cap shrinks the box (aspect-ratio + max-height), not just clips it.
+// Best effort (D87-D91); X now uses Tailwind classes and no test ids, so the rules key on main/aside structure, inline aspect-ratio styles,
+// the carousel's --x-carousel-bleed custom property and its padding-bottom spacer. Sizes are the custom properties at the top.
 const X_COMPACT_CSS = `
-:root { --gd-media-multi: 300px; --gd-media-single: 380px; }
-[data-testid="sidebarColumn"] { display: none !important; }
-[data-testid="primaryColumn"] { max-width: none !important; width: auto !important; flex: 1 1 auto !important; }
-article[data-testid="tweet"] [data-testid="tweetPhoto"],
-article[data-testid="tweet"] [data-testid="videoPlayer"] { max-height: var(--gd-media-single) !important; }
-article[data-testid="tweet"] [data-testid="tweetPhoto"] img { object-fit: contain !important; }
-article[data-testid="tweet"] [data-testid="tweetPhoto"] > div:first-child { padding-bottom: 0 !important; height: var(--gd-media-single) !important; }
-article[data-testid="tweet"] div:has(> [data-testid="tweetPhoto"] ~ [data-testid="tweetPhoto"]) [data-testid="tweetPhoto"],
-article[data-testid="tweet"] div:has(> div > [data-testid="tweetPhoto"] ~ div > [data-testid="tweetPhoto"]) [data-testid="tweetPhoto"] { max-height: var(--gd-media-multi) !important; height: var(--gd-media-multi) !important; }
-article[data-testid="tweet"] [data-testid="videoPlayer"] video { max-height: var(--gd-media-single) !important; object-fit: contain !important; }
-[aria-modal="true"] [data-testid="tweetPhoto"], [aria-modal="true"] [data-testid="videoPlayer"] { max-height: none !important; height: auto !important; }
+:root { --gd-media-multi: 300px; --gd-media-single: 380px; --gd-feed-width: 760px; }
+main + aside { display: none !important; }
+main:has(+ aside) { max-width: var(--gd-feed-width) !important; --x-timeline-max-width: var(--gd-feed-width); }
+div:has(> main + aside) { grid-template-columns: minmax(0, var(--gd-feed-width)) !important; justify-content: start; }
+main article div[style*="aspect-ratio"] { height: var(--gd-media-single) !important; width: auto !important; max-width: 100% !important; }
+main article [style*="--x-carousel-bleed"] div[style*="aspect-ratio"] { height: var(--gd-media-multi) !important; }
+main article div[style*="padding-bottom"]:has([style*="--x-carousel-bleed"]) { padding-bottom: 0 !important; height: calc(var(--gd-media-multi) + 8px) !important; }
 `
 for (const x of PRESETS) if (x.id === 'x') x.compactMedia = { css: X_COMPACT_CSS }
 

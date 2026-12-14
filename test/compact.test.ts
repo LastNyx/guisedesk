@@ -23,7 +23,8 @@ describe('compactOn (D88)', () => {
 describe('X compact preset (D89)', () => {
   it('carries the css with the hooks and custom properties', () => {
     const css = presetFor('x')!.compactMedia!.css
-    for (const s of ['sidebarColumn', 'primaryColumn', 'tweetPhoto', 'videoPlayer', '--gd-media-multi', '--gd-media-single']) expect(css).toContain(s)
+    for (const s of ['main + aside', 'aspect-ratio', '--x-carousel-bleed', '--gd-media-multi', '--gd-media-single', '--gd-feed-width']) expect(css).toContain(s)
+    expect(css).not.toContain('data-testid')
     expect(PRESETS.filter((p) => p.compactMedia).map((p) => p.id)).toEqual(['x'])
   })
 })
