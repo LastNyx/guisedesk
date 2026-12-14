@@ -93,7 +93,8 @@ const X_COMPACT_CSS = `
 main + aside { display: none !important; }
 main:has(+ aside) { max-width: var(--gd-feed-width) !important; --x-timeline-max-width: var(--gd-feed-width); }
 div:has(> main + aside) { grid-template-columns: minmax(0, var(--gd-feed-width)) !important; justify-content: start; }
-main article div[style*="aspect-ratio"] { height: var(--gd-media-single) !important; width: auto !important; max-width: 100% !important; }
+main article div[style*="aspect-ratio"] { height: var(--gd-media-single) !important; width: auto !important; max-width: 100% !important; align-self: flex-start !important; justify-self: start !important; }
+main article div[style*="aspect-ratio"] > div img { height: 100% !important; object-fit: contain !important; }
 main article [style*="--x-carousel-bleed"] div[style*="aspect-ratio"] { height: var(--gd-media-multi) !important; }
 main article div[style*="padding-bottom"]:has([style*="--x-carousel-bleed"]) { padding-bottom: 0 !important; height: calc(var(--gd-media-multi) + 8px) !important; }
 `
