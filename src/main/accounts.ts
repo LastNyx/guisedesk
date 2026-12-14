@@ -18,6 +18,8 @@ export interface Account {
   muted?: boolean
   /** Blur media in the service view until hovered (D42, D43). */
   blurMedia?: boolean
+  /** Smaller feed media on services whose preset has compactMedia; undefined counts as on (D88). */
+  compactMedia?: boolean
   /** WhatsApp privacy blur parts (D48); a missing flag means on. */
   blurParts?: Partial<Record<Part, boolean>>
   /** Keep the text of messages deleted for everyone (WhatsApp only, D47b). */
@@ -104,6 +106,13 @@ export function setMuted(dir: string, id: string, muted: boolean): Account[] {
 /** Sets one account's blur-media flag (D42) and returns the saved list. */
 export function setBlurMedia(dir: string, id: string, blurMedia: boolean): Account[] {
   const accounts = loadAccounts(dir).map((a) => (a.id === id ? { ...a, blurMedia } : a))
+  saveAccounts(dir, accounts)
+  return accounts
+}
+
+/** Sets one account's compact-media flag (D88) and returns the saved list. */
+export function setCompactMedia(dir: string, id: string, compactMedia: boolean): Account[] {
+  const accounts = loadAccounts(dir).map((a) => (a.id === id ? { ...a, compactMedia } : a))
   saveAccounts(dir, accounts)
   return accounts
 }

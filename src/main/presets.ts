@@ -20,6 +20,8 @@ export interface Preset {
   postLink?: { container: string; link: string }
   /** Posts container whose big media (by rendered size) is blurred until hovered (D42, D43). */
   blurMedia?: BlurHint
+  /** CSS inserted into the feed view to shrink feed media and widen the feed (D87-D90); each account can switch it off. */
+  compactMedia?: { css: string }
   /** The service can keep text of messages deleted for everyone (D47b); each account switches it on. */
   keepDeleted?: boolean
   /** Mouse drag scrolls sideways rows of media (D44). */
@@ -83,6 +85,23 @@ for (const x of PRESETS) if (x.id === 'whatsapp') x.keepDeleted = true
 for (const x of PRESETS)
   if (x.id === 'instagram')
     x.peek = { tile: 'a[href*="/p/"], a[href*="/reel/"]', exclude: 'article, [role="dialog"]', paneCss: 'nav, [role="navigation"], footer { display: none !important; }' }
+
+// Best effort (D87-D90); X's markup drifts, so the planner tunes this live. Sizes are the custom properties at the top.
+// Media boxes use inline padding-bottom spacers with absolute children, so the cap shrinks the box (aspect-ratio + max-height), not just clips it.
+const X_COMPACT_CSS = `
+:root { --gd-media-multi: 300px; --gd-media-single: 380px; }
+[data-testid="sidebarColumn"] { display: none !important; }
+[data-testid="primaryColumn"] { max-width: none !important; width: auto !important; flex: 1 1 auto !important; }
+article[data-testid="tweet"] [data-testid="tweetPhoto"],
+article[data-testid="tweet"] [data-testid="videoPlayer"] { max-height: var(--gd-media-single) !important; }
+article[data-testid="tweet"] [data-testid="tweetPhoto"] img { object-fit: contain !important; }
+article[data-testid="tweet"] [data-testid="tweetPhoto"] > div:first-child { padding-bottom: 0 !important; height: var(--gd-media-single) !important; }
+article[data-testid="tweet"] div:has(> [data-testid="tweetPhoto"] ~ [data-testid="tweetPhoto"]) [data-testid="tweetPhoto"],
+article[data-testid="tweet"] div:has(> div > [data-testid="tweetPhoto"] ~ div > [data-testid="tweetPhoto"]) [data-testid="tweetPhoto"] { max-height: var(--gd-media-multi) !important; height: var(--gd-media-multi) !important; }
+article[data-testid="tweet"] [data-testid="videoPlayer"] video { max-height: var(--gd-media-single) !important; object-fit: contain !important; }
+[aria-modal="true"] [data-testid="tweetPhoto"], [aria-modal="true"] [data-testid="videoPlayer"] { max-height: none !important; height: auto !important; }
+`
+for (const x of PRESETS) if (x.id === 'x') x.compactMedia = { css: X_COMPACT_CSS }
 
 /** Custom URL service: kind feed by default; start URL and hosts come from the account. */
 export const CUSTOM_PRESET_ID = 'custom'

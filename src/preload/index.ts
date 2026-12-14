@@ -219,6 +219,7 @@ if (service) {
   onOpenSheet: (cb: (id: string) => void) => ipcRenderer.on('ui:sheet', (_e, id) => cb(id)),
   setBlur: (id: string, on: boolean) => ipcRenderer.invoke('accounts:blur', id, on),
   setBlurPart: (id: string, part: string, on: boolean) => ipcRenderer.invoke('accounts:blurpart', id, part, on),
+  setCompact: (id: string, on: boolean) => ipcRenderer.invoke('accounts:compact', id, on),
   setKeepDeleted: (id: string, on: boolean) => ipcRenderer.invoke('accounts:keepdeleted', id, on),
   setExtension: (id: string, extId: string, on: boolean) => ipcRenderer.invoke('accounts:extension', id, extId, on),
   extensions: () => ipcRenderer.invoke('ext:list'),
