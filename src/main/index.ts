@@ -5,11 +5,12 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, nativeImage, powerMonitor, safeStorage, session, shell, WebContentsView } from 'electron'
 import { appRoot, dataDir, devUnlocked } from './paths'
-import { addAccount, applyHandOver, IDLE_POLICIES, loadAccounts, loadDisabled, loadDnd, loadIdleMinutes, loadProxyAuth, loadQuietWorkHours, migrateProxyAuth, setProxyAuthCodec, loadSchedule, loadSplit, saveProxyAuth, saveSchedule, saveSplit, saveQuietWorkHours, loadSelected, loadSidebarCollapsed, saveSidebarCollapsed, loadSidebarLayout, saveSidebarLayout, orderedAccounts, saveDnd, saveSelected, setAccountProxy, setIdlePolicy, reorderAccounts, setMuted, setBlurMedia, setBlurPart, setKeepDeleted, setExtensions, setServiceEnabled, setSignIn, setZoom, type Account, type SplitState } from './accounts'
+import { addAccount, applyHandOver, IDLE_POLICIES, loadAccounts, loadDisabled, loadDnd, loadIdleMinutes, loadProxyAuth, loadQuietWorkHours, migrateProxyAuth, setProxyAuthCodec, loadSchedule, loadSplit, saveProxyAuth, saveSchedule, saveSplit, saveQuietWorkHours, loadSelected, loadSidebarCollapsed, saveSidebarCollapsed, loadSidebarLayout, saveSidebarLayout, orderedAccounts, saveDnd, saveSelected, setAccountProxy, setIdlePolicy, reorderAccounts, setMuted, setBlurMedia, setCompactMedia, setBlurPart, setKeepDeleted, setExtensions, setServiceEnabled, setSignIn, setZoom, type Account, type SplitState } from './accounts'
 import { logOut, removeAccount } from './accountops'
 import { overlay } from './composite'
 import { cacheFavicon, readIcon, type Fetcher } from './favicon'
 import { validateNewAccount } from './validate'
+import { compactOn, createCompact } from './compact'
 import { presetFor, CHROME_UA } from './presets'
 import { redirectAllowed, route } from './links'
 import { candidatesFor, homesOf, pickTarget, siblingsFor } from './servicelinks'
@@ -136,6 +137,9 @@ let disabled = new Set<string>()
 // Which account a service view's webContents belongs to, for notification IPC.
 const owner = new Map<number, Account>()
 /** What the service preload needs for the blur: the main switch and the enabled parts (D48). */
+// Compact media (D87-D90): CSS inserted per page load by main, removed live on toggle. Peek panes and popups are not touched.
+const compact = createCompact()
+const compactCss = (a?: Account) => (a && compactOn(a, presetFor(a.serviceId)) ? presetFor(a.serviceId)!.compactMedia!.css : undefined)
 const blurState = (a?: Account) => ({ on: !!a?.blurMedia, parts: partsOn(a?.blurParts) })
 // Hibernation (D7): sleep = view destroyed, partition kept. sleepState feeds the sidebar (ZZ) and the asleep panel.
 const hib = createHibernator(Date.now)
@@ -788,6 +792,8 @@ function viewFor(a: Account): WebContentsView {
     // Saved zoom (D32): applied now and again after each load (a new origin starts at 100%).
     v.webContents.setZoomLevel(a.zoom ?? 0)
     v.webContents.on('dom-ready', () => v!.webContents.setZoomLevel(owner.get(v!.webContents.id)?.zoom ?? 0))
+    const css = presetFor(a.serviceId)?.compactMedia?.css
+    if (css) v.webContents.on('dom-ready', () => void compact.onPage(v!.webContents, css, !!compactCss(owner.get(v!.webContents.id))).catch(() => {}))
     // Extensions (D49) must be loaded before the page so their content scripts run on it.
     const wc = v.webContents
     // WhatsApp keeps its login in IndexedDB, so the cookie check cannot see it (D50). Once the page is up, look for
@@ -2308,6 +2314,16 @@ function createWindow(): BrowserWindow {
     const held = owner.get(v?.webContents.id ?? -1)
     if (held) held.blurMedia = !!on
     if (v && !v.webContents.isDestroyed()) v.webContents.send('blur:set', blurState(held ?? accounts.find((a) => a.id === id)))
+    return snapshot()
+  })
+  gipc.handle('accounts:compact', (_e: unknown, id: string, on: boolean) => {
+    if (!accounts.some((a) => a.id === id)) return snapshot()
+    accounts = orderedAccounts(setCompactMedia(dir, id, !!on))
+    const v = views.get(id)
+    const held = owner.get(v?.webContents.id ?? -1)
+    if (held) held.compactMedia = !!on
+    const css = presetFor(held?.serviceId ?? '')?.compactMedia?.css
+    if (v && css && !v.webContents.isDestroyed()) void compact.toggle(v.webContents, css, !!on).catch(() => {})
     return snapshot()
   })
   gipc.handle('accounts:blurpart', (_e: unknown, id: string, part: string, on: boolean) => {

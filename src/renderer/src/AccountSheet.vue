@@ -12,7 +12,7 @@ import { logoStyle } from './logos'
 
 const props = defineProps<{
   account: {
-    id: string; serviceId: string; label: string; colour: string; idlePolicy?: string; muted?: boolean; blurMedia?: boolean; blurParts?: Record<string, boolean>; keepDeleted?: boolean; keeperUnavailable?: boolean; extensions?: string[]; extError?: string; shareWith?: string; hostId?: string; isHost?: boolean; proxy?: string; proxyUser?: string; signIn?: { google?: string }
+    id: string; serviceId: string; label: string; colour: string; idlePolicy?: string; muted?: boolean; blurMedia?: boolean; compactMedia?: boolean; blurParts?: Record<string, boolean>; keepDeleted?: boolean; keeperUnavailable?: boolean; extensions?: string[]; extError?: string; shareWith?: string; hostId?: string; isHost?: boolean; proxy?: string; proxyUser?: string; signIn?: { google?: string }
     custom?: { name: string; icon?: string }
   }
   accounts?: { id: string; serviceId: string; label: string; shareWith?: string; hostId?: string; isHost?: boolean; proxy?: string; signIn?: { google?: string } }[]
@@ -21,7 +21,7 @@ const props = defineProps<{
   /** A save error from main (the address itself is checked here first). */
   proxyError?: string
 }>()
-const emit = defineEmits<{ policy: [value: string]; mute: [muted: boolean]; blur: [on: boolean]; blurPart: [part: string, on: boolean]; keepDeleted: [on: boolean]; proxy: [value: string]; logout: []; remove: []; done: []; signin: [choice: { kind: 'identity'; id: string } | { kind: 'new' } | { kind: 'none' } | { kind: 'unlink' }] }>()
+const emit = defineEmits<{ policy: [value: string]; mute: [muted: boolean]; blur: [on: boolean]; compact: [on: boolean]; blurPart: [part: string, on: boolean]; keepDeleted: [on: boolean]; proxy: [value: string]; logout: []; remove: []; done: []; signin: [choice: { kind: 'identity'; id: string } | { kind: 'new' } | { kind: 'none' } | { kind: 'unlink' }] }>()
 
 const confirming = ref(false)
 const loggedOut = ref(false)
@@ -119,6 +119,10 @@ function logout() {
       <div v-if="presetFor(account.serviceId)?.blurMedia" class="sr mute">
         <span class="t"><b>{{ blurLabel }}</b><span>{{ account.serviceId === 'whatsapp' ? 'Chats and messages show when you rest the pointer on them' : 'Photos and video show when you rest the pointer on them' }}</span></span>
         <button class="tg" :class="{ on: account.blurMedia }" role="switch" :aria-checked="!!account.blurMedia" :aria-label="blurLabel" @click="emit('blur', !account.blurMedia)"></button>
+      </div>
+      <div v-if="presetFor(account.serviceId)?.compactMedia" class="sr mute">
+        <span class="t"><b>Compact media</b><span>Smaller feed images, wider feed</span></span>
+        <button class="tg" :class="{ on: account.compactMedia !== false }" role="switch" :aria-checked="account.compactMedia !== false" aria-label="Compact media" @click="emit('compact', account.compactMedia === false)"></button>
       </div>
       <div v-if="account.serviceId === 'whatsapp'" class="blurparts">
         <div v-for="[part, label] in BLUR_PARTS" :key="part" class="sr mute sub">

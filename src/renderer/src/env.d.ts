@@ -18,6 +18,7 @@ interface AccountRow {
   order: number
   muted?: boolean
   blurMedia?: boolean
+  compactMedia?: boolean
   blurParts?: Partial<Record<'messages' | 'previews' | 'avatars' | 'names', boolean>>
   keepDeleted?: boolean
   /** Chrome extension ids on for this account (D49). */
@@ -233,6 +234,7 @@ interface Window {
     setBlur(id: string, on: boolean): Promise<Snapshot>
     /** One WhatsApp privacy blur part on or off (D48). */
     setBlurPart(id: string, part: string, on: boolean): Promise<Snapshot>
+    setCompact(id: string, on: boolean): Promise<Snapshot>
     setKeepDeleted(id: string, on: boolean): Promise<Snapshot>
     /** Turn a known Chrome extension on or off for one account (D49); WhatsApp reloads. */
     setExtension(id: string, extId: string, on: boolean): Promise<Snapshot>
